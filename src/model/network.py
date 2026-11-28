@@ -59,9 +59,9 @@ class MuCaroNetwork:
         )
 
     @torch.no_grad()
-    def verify_contract(self, obs_shape: tuple, action_space_size: int, device="cpu"):
-        dummy_obs = torch.zeros((2, *obs_shape), dtype=torch.float32, device=device)
-        dummy_act = torch.zeros((2,), dtype=torch.long, device=device)
+    def verify_contract(self, obs_shape: tuple, action_space_size: int):
+        dummy_obs = torch.zeros((2, *obs_shape), dtype=torch.float32)
+        dummy_act = torch.zeros((2,), dtype=torch.long)
 
         h0, p0, v0 = self.initial_inference(dummy_obs, training=False)
         h1, r1, p1, v1 = self.recurrent_inference(h0, dummy_act, training=False)
