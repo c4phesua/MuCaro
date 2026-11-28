@@ -1,5 +1,6 @@
 import random
 from collections import deque
+from datetime import datetime
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -247,6 +248,7 @@ class MuCaroTrainer:
             history.append(iter_metrics)
 
             log_str = (
+                f"[{datetime.now():%Y-%m-%d %H:%M:%S}] "
                 f"[Iter {iteration:03d}/{num_iterations:03d}] "
                 f"Buffer: {len(self.replay_buffer)} | "
                 f"Loss: {iter_metrics['total_loss']:.4f} "
