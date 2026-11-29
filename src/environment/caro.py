@@ -59,8 +59,8 @@ class Board:
         check_vectors = [[0, 1], [1, 0], [1, 1], [1, -1]]
         current_x = current_index % self.size
         current_y = current_index // self.size
-        player_state = self.state[self.current_player].tolist()
-        opponent_state = self.state[(self.current_player + 1) % 2].tolist()
+        player_state = self.state[self.current_player].numpy(force=True)
+        opponent_state = self.state[(self.current_player + 1) % 2].numpy(force=True)
         for dx, dy in check_vectors:
             counter = 1
             block_end = 0
