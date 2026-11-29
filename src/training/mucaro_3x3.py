@@ -1,5 +1,3 @@
-import threading
-
 import torch
 
 from environment.caro import Board
@@ -7,22 +5,11 @@ from environment.eval import random_evaluator
 from mcts.tree import MCTS
 from model.trainer import MuCaroTrainer
 from training.network3x3 import get_mucaro_3x3_network
+from training.utils import set_global_default_device
 
 MODEL_NAME = "3x3"
 GAMMA = 0.99
 torch.set_default_device('cuda')
-
-
-def set_global_default_device(device: str = "cuda"):
-    torch.set_default_device(device)
-    orig_run = threading.Thread.run
-
-    def _run_with_device(self, *args, **kwargs):
-        torch.set_default_device(device)
-        return orig_run(self, *args, **kwargs)
-
-    threading.Thread.run = _run_with_device
-
 
 if __name__ == '__main__':
     set_global_default_device()
