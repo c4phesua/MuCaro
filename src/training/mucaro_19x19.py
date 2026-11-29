@@ -1,4 +1,7 @@
 import os
+from functools import partial
+
+from environment.fast_eval import caro_evaluator
 
 os.environ['KERAS_BACKEND'] = 'torch'
 
@@ -23,5 +26,11 @@ if __name__ == '__main__':
     mcts.root_dirichlet_alpha = 0.0277
     trainer = MuCaroTrainer(env=env, network=mu_network, mcts=mcts, use_valid_mask=True, unroll_steps=10,
                             discount=GAMMA, temp_threshold=5, buffer_size=10000, lr=1e-3, num_simulations=80)
-    trainer.run(evaluator=random_evaluator, num_iterations=1000, train_steps_per_iter=2, games_per_iter=5,
+    evaluator_fn = partial(
+        caro_evaluator,
+        num_workers=8,
+        eval_simulations=50,
+        max_moves=400,
+    )
+    trainer.run(evaluator=evaluator_fn, num_iterations=1000, train_steps_per_iter=2, games_per_iter=5,
                 min_buffer_size=10, model_name=f'{MODEL_NAME}-v1', checkpoint_path='../../checkpoints')
