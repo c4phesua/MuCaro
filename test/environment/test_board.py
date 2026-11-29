@@ -142,6 +142,107 @@ def test_play_check_win_5x5():
     assert torch.equal(result['next_state'], expected_state)
 
 
+def test_play_check_win_5x5_restricted():
+    board = Board(size=5, is_restricted=True)
+    result = board.play(7)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(2)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(12)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(22)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(17)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(21)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(5)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(23)
+    assert result['done'] is True
+    assert result['winner'] == 1
+    expected_state = torch.tensor([[0, 0, 1, 0, 0,
+                                    0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 0,
+                                    0, 1, 1, 1, 0],
+                                   [0, 0, 0, 0, 0,
+                                    1, 0, 1, 0, 0,
+                                    0, 0, 1, 0, 0,
+                                    0, 0, 1, 0, 0,
+                                    0, 0, 0, 0, 0]], dtype=torch.float32)
+    assert torch.equal(result['next_state'], expected_state)
+
+
+def test_play_check_win_5x5_restricted_open_1_end():
+    board = Board(size=5, is_restricted=True)
+    result = board.play(7)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(2)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(12)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(23)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(17)
+    assert result['done'] is True
+    assert result['winner'] == 0
+    expected_state = torch.tensor([
+        [0, 0, 0, 0, 0,
+         0, 0, 1, 0, 0,
+         0, 0, 1, 0, 0,
+         0, 0, 1, 0, 0,
+         0, 0, 0, 0, 0],
+        [0, 0, 1, 0, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 0, 1, 0]], dtype=torch.float32)
+    assert torch.equal(result['next_state'], expected_state)
+
+
+def test_play_check_win_5x5_restricted_edge():
+    board = Board(size=5, is_restricted=True)
+    result = board.play(2)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(17)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(7)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(3)
+    assert result['done'] is False
+    assert result['winner'] is None
+    result = board.play(12)
+    assert result['done'] is True
+    assert result['winner'] == 0
+    expected_state = torch.tensor([
+        [0, 0, 1, 0, 0,
+         0, 0, 1, 0, 0,
+         0, 0, 1, 0, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 1, 0, 0,
+         0, 0, 0, 0, 0]], dtype=torch.float32)
+    assert torch.equal(result['next_state'], expected_state)
+
+
 def test_get_legal_moves():
     board = Board(size=3)
     board.play(0)
