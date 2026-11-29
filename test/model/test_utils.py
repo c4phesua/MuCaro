@@ -10,7 +10,7 @@ from keras.src.layers import Concatenate, Dense, Embedding, Flatten, LayerNormal
 
 from mcts.tree import MCTS
 from model.network import MuCaroNetwork
-from model.utils import save_checkpoint, load_checkpoint
+from model.utils import load_checkpoint, save_checkpoint
 
 
 def _create_dummy_mcts():
@@ -30,6 +30,17 @@ def _create_dummy_mcts():
         pb_c_init=1.25,
         root_dirichlet_alpha=0.3,
         root_exploration_fraction=0.25,
+    )
+
+
+def _all_network_parameters(network):
+    """Collects parameters across all five MuZero/EfficientZero sub-networks."""
+    return (
+        list(network.h_network.parameters())
+        + list(network.f_network.parameters())
+        + list(network.g_network.parameters())
+        + list(network.projector_network.parameters())
+        + list(network.predictor_network.parameters())
     )
 
 
@@ -53,7 +64,8 @@ def test_save_checkpoint_structure_and_metadata(mock_makedirs, mock_torch_save):
         model_name="mucaro_v1",
         iteration=50,
         save_dir="./dummy_checkpoints",
-        win_length=3
+        win_length=3,
+        is_restricted=True,
     )
 
     mock_makedirs.assert_called_once_with("./dummy_checkpoints", exist_ok=True)
@@ -72,12 +84,13 @@ def test_save_checkpoint_structure_and_metadata(mock_makedirs, mock_torch_save):
         "eval_stats",
         "action_space_size",
         "board_size",
+        "win_length",
+        "is_restricted",
         "gamma",
         "pb_c_base",
         "pb_c_init",
         "root_dirichlet_alpha",
         "root_exploration_fraction",
-        "win_length",
     }
     assert set(saved_dict.keys()) == expected_keys
 
@@ -88,6 +101,7 @@ def test_save_checkpoint_structure_and_metadata(mock_makedirs, mock_torch_save):
     assert saved_dict["action_space_size"] == 9
     assert saved_dict["board_size"] == (3, 3)
     assert saved_dict["win_length"] == 3
+    assert saved_dict["is_restricted"] is True
     assert saved_dict["gamma"] == 0.99
     assert saved_dict["pb_c_base"] == 19652.0
     assert saved_dict["pb_c_init"] == 1.25
@@ -115,7 +129,7 @@ def test_save_checkpoint_structure_and_metadata(mock_makedirs, mock_torch_save):
 @patch("torch.save")
 @patch("os.makedirs")
 def test_save_checkpoint_filename_formatting(
-        mock_makedirs, mock_torch_save, win_percentage, expected_suffix
+    mock_makedirs, mock_torch_save, win_percentage, expected_suffix
 ):
     """Verify checkpoint filename formats win percentage accurately across boundary values."""
     mcts = _create_dummy_mcts()
@@ -131,7 +145,8 @@ def test_save_checkpoint_filename_formatting(
         model_name="caro15",
         iteration=10,
         save_dir="./out",
-        win_length=3
+        win_length=5,
+        is_restricted=False,
     )
 
     _, saved_path = mock_torch_save.call_args[0]
@@ -141,25 +156,20 @@ def test_save_checkpoint_filename_formatting(
 def test_save_checkpoint_roundtrip_serialization(tmp_path):
     """
     End-to-end test writing a real .pt file to a temporary directory (auto-cleaned by pytest)
-    and reloading it with torch.load to verify weight, BatchNorm buffer, and optimizer state integrity
-    across all 5 sub-networks.
+    and reloading it with torch.load to verify weight, BatchNorm buffer, metadata, and
+    optimizer state integrity across all 5 sub-networks.
     """
     mcts = _create_dummy_mcts()
     mcts.network.projector_network = nn.Sequential(nn.Linear(32, 32), nn.BatchNorm1d(32))
-    mcts.network.predictor_network = nn.Sequential(nn.Linear(32, 16), nn.BatchNorm1d(16), nn.Linear(16, 32))
+    mcts.network.predictor_network = nn.Sequential(
+        nn.Linear(32, 16), nn.BatchNorm1d(16), nn.Linear(16, 32)
+    )
 
     # Populate BatchNorm running stats with a forward pass
     dummy_x = torch.randn(4, 32)
     _ = mcts.network.predictor_network(mcts.network.projector_network(dummy_x))
 
-    params = (
-        list(mcts.network.h_network.parameters())
-        + list(mcts.network.f_network.parameters())
-        + list(mcts.network.g_network.parameters())
-        + list(mcts.network.projector_network.parameters())
-        + list(mcts.network.predictor_network.parameters())
-    )
-    optimizer = torch.optim.AdamW(params, lr=1e-3)
+    optimizer = torch.optim.AdamW(_all_network_parameters(mcts.network), lr=1e-3)
     eval_stats = {"win": 8, "tie": 1, "lose": 1, "win_percentage": 0.8}
 
     save_dir = str(tmp_path / "checkpoints")
@@ -171,7 +181,8 @@ def test_save_checkpoint_roundtrip_serialization(tmp_path):
         model_name="roundtrip_test",
         iteration=7,
         save_dir=save_dir,
-        win_length=3
+        win_length=3,
+        is_restricted=True,
     )
 
     expected_file = tmp_path / "checkpoints" / "roundtrip_test-7-80pct.pt"
@@ -180,6 +191,8 @@ def test_save_checkpoint_roundtrip_serialization(tmp_path):
     loaded = torch.load(expected_file, map_location="cpu", weights_only=False)
     assert loaded["iteration"] == 7
     assert loaded["board_size"] == (3, 3)
+    assert loaded["win_length"] == 3
+    assert loaded["is_restricted"] is True
     assert torch.equal(
         loaded["h_network_state"]["weight"], mcts.network.h_network.weight.cpu()
     )
@@ -210,7 +223,9 @@ def test_save_checkpoint_does_not_mutate_mcts():
     f_net = nn.Linear(32, 9)
     g_net = nn.Linear(32, 32)
     projector_net = nn.Sequential(nn.Linear(32, 32), nn.BatchNorm1d(32))
-    predictor_net = nn.Sequential(nn.Linear(32, 16), nn.BatchNorm1d(16), nn.Linear(16, 32))
+    predictor_net = nn.Sequential(
+        nn.Linear(32, 16), nn.BatchNorm1d(16), nn.Linear(16, 32)
+    )
 
     h_net.train()
     f_net.eval()
@@ -241,9 +256,7 @@ def test_save_checkpoint_does_not_mutate_mcts():
     eval_stats = {"win": 7, "tie": 1, "lose": 2, "win_percentage": 0.7}
 
     # Snapshot all scalar attributes, training modes, and cloned parameter tensors before saving
-    attrs_before = {
-        k: copy.deepcopy(v) for k, v in vars(mcts).items() if k != "network"
-    }
+    attrs_before = {k: copy.deepcopy(v) for k, v in vars(mcts).items() if k != "network"}
     modes_before = {
         "h": mcts.network.h_network.training,
         "f": mcts.network.f_network.training,
@@ -255,8 +268,14 @@ def test_save_checkpoint_does_not_mutate_mcts():
         "h": {k: v.detach().clone() for k, v in mcts.network.h_network.state_dict().items()},
         "f": {k: v.detach().clone() for k, v in mcts.network.f_network.state_dict().items()},
         "g": {k: v.detach().clone() for k, v in mcts.network.g_network.state_dict().items()},
-        "projector": {k: v.detach().clone() for k, v in mcts.network.projector_network.state_dict().items()},
-        "predictor": {k: v.detach().clone() for k, v in mcts.network.predictor_network.state_dict().items()},
+        "projector": {
+            k: v.detach().clone()
+            for k, v in mcts.network.projector_network.state_dict().items()
+        },
+        "predictor": {
+            k: v.detach().clone()
+            for k, v in mcts.network.predictor_network.state_dict().items()
+        },
     }
 
     with patch("os.makedirs"), patch("torch.save"):
@@ -268,7 +287,8 @@ def test_save_checkpoint_does_not_mutate_mcts():
             model_name="immutability_test",
             iteration=15,
             save_dir="./dummy_checkpoints",
-            win_length=3
+            win_length=3,
+            is_restricted=True,
         )
 
     # 1. Verify no attributes were added, removed, or modified on MCTS
@@ -301,7 +321,7 @@ def test_save_checkpoint_does_not_mutate_mcts():
 
 def build_test_network(hidden_dim: int = 32) -> MuCaroNetwork:
     """
-    Constructs and initializes a 3x3 MuCaroNetwork with explicit layer names
+    Constructs and initializes a 3x3 MuCaroNetwork (all 5 sub-networks) with explicit layer names
     so state_dict keys remain deterministic across separate instances in Keras 3.
     """
     net = MuCaroNetwork()
@@ -344,12 +364,34 @@ def build_test_network(hidden_dim: int = 32) -> MuCaroNetwork:
         inputs=[g_latent_in, g_action_in], outputs=[g_lat, g_rew], name="g_network"
     )
 
-    # Trigger Keras 3 lazy weight initialization
+    net.projector_network = Sequential(
+        [
+            Input(shape=(hidden_dim,)),
+            Dense(hidden_dim, activation="silu", name="proj_dense_1"),
+            LayerNormalization(name="proj_ln"),
+            Dense(hidden_dim, activation="linear", name="proj_dense_2"),
+        ],
+        name="projector_network",
+    )
+
+    net.predictor_network = Sequential(
+        [
+            Input(shape=(hidden_dim,)),
+            Dense(hidden_dim // 2, activation="silu", name="pred_dense_1"),
+            LayerNormalization(name="pred_ln"),
+            Dense(hidden_dim, activation="linear", name="pred_dense_2"),
+        ],
+        name="predictor_network",
+    )
+
+    # Trigger Keras 3 lazy weight initialization for all 5 sub-networks
     dummy_obs = torch.zeros((1, 2, 9))
     dummy_action = torch.zeros((1, 1), dtype=torch.long)
     latent = net.h_network(dummy_obs)
     net.f_network(latent)
     net.g_network([latent, dummy_action])
+    projected = net.projector_network(latent)
+    net.predictor_network(projected)
 
     return net
 
@@ -366,12 +408,12 @@ def sample_checkpoint(tmp_path):
             p.fill_(-0.02 * (i + 1))
         for i, p in enumerate(source_net.g_network.parameters()):
             p.fill_(0.03 * (i + 1))
+        for i, p in enumerate(source_net.projector_network.parameters()):
+            p.fill_(-0.04 * (i + 1))
+        for i, p in enumerate(source_net.predictor_network.parameters()):
+            p.fill_(0.05 * (i + 1))
 
-    all_params = (
-        list(source_net.h_network.parameters())
-        + list(source_net.f_network.parameters())
-        + list(source_net.g_network.parameters())
-    )
+    all_params = _all_network_parameters(source_net)
     optimizer = torch.optim.AdamW(all_params, lr=2e-4)
 
     # Perform one dummy step so optimizer state buffers are populated
@@ -385,6 +427,8 @@ def sample_checkpoint(tmp_path):
         "h_network_state": source_net.h_network.state_dict(),
         "f_network_state": source_net.f_network.state_dict(),
         "g_network_state": source_net.g_network.state_dict(),
+        "projector_network_state": source_net.projector_network.state_dict(),
+        "predictor_network_state": source_net.predictor_network.state_dict(),
         "gamma": 0.99,
         "pb_c_base": 19652.0,
         "pb_c_init": 1.25,
@@ -394,7 +438,8 @@ def sample_checkpoint(tmp_path):
         "board_size": (3, 3),
         "iteration": 200,
         "eval_stats": {"win": 36, "tie": 1, "lose": 13, "win_percentage": 0.72},
-        "win_length": 3
+        "win_length": 3,
+        "is_restricted": True,
     }
     torch.save(payload, ckpt_path)
     return str(ckpt_path), source_net, payload
@@ -425,8 +470,14 @@ def test_load_checkpoint_restores_network_weights_and_outputs(sample_checkpoint)
     mcts, _, _ = load_checkpoint(ckpt_path, network=target_net)
     loaded_net = mcts.network
 
-    # 1. Verify exact state_dict parameter parity across all three sub-networks
-    for subnet_name in ("h_network", "f_network", "g_network"):
+    # 1. Verify exact state_dict parameter parity across all five sub-networks
+    for subnet_name in (
+        "h_network",
+        "f_network",
+        "g_network",
+        "projector_network",
+        "predictor_network",
+    ):
         src_state = getattr(source_net, subnet_name).state_dict()
         dst_state = getattr(loaded_net, subnet_name).state_dict()
 
@@ -436,7 +487,7 @@ def test_load_checkpoint_restores_network_weights_and_outputs(sample_checkpoint)
                 src_state[key], dst_state[key]
             ), f"Weight mismatch in {subnet_name}.{key}"
 
-    # 2. Verify forward-pass behavioral equivalence
+    # 2. Verify forward-pass behavioral equivalence across all five sub-networks
     obs = torch.randn((2, 2, 9))
     action = torch.tensor([[0], [4]], dtype=torch.long)
 
@@ -455,6 +506,14 @@ def test_load_checkpoint_restores_network_weights_and_outputs(sample_checkpoint)
         assert torch.allclose(src_next_lat, dst_next_lat, atol=1e-6)
         assert torch.allclose(src_rew, dst_rew, atol=1e-6)
 
+        src_proj = source_net.projector_network(src_latent)
+        dst_proj = loaded_net.projector_network(dst_latent)
+        assert torch.allclose(src_proj, dst_proj, atol=1e-6)
+
+        src_pred = source_net.predictor_network(src_proj)
+        dst_pred = loaded_net.predictor_network(dst_proj)
+        assert torch.allclose(src_pred, dst_pred, atol=1e-6)
+
 
 def test_load_checkpoint_restores_optimizer_and_metadata(sample_checkpoint):
     ckpt_path, _, expected = sample_checkpoint
@@ -466,19 +525,83 @@ def test_load_checkpoint_restores_optimizer_and_metadata(sample_checkpoint):
         "board_size": expected["board_size"],
         "iteration": expected["iteration"],
         "eval_stats": expected["eval_stats"],
-        "win_length": 3
+        "win_length": expected["win_length"],
+        "is_restricted": expected["is_restricted"],
     }
 
-    all_params = (
-        list(mcts.network.h_network.parameters())
-        + list(mcts.network.f_network.parameters())
-        + list(mcts.network.g_network.parameters())
-    )
-    restored_opt = torch.optim.AdamW(all_params, lr=1e-3)
+    restored_opt = torch.optim.AdamW(_all_network_parameters(mcts.network), lr=1e-3)
     restored_opt.load_state_dict(optimizer_state)
 
     assert restored_opt.param_groups[0]["lr"] == pytest.approx(2e-4)
     assert len(restored_opt.state) > 0
+
+
+def test_save_and_load_checkpoint_end_to_end(tmp_path):
+    """Verify full compatibility between save_checkpoint and load_checkpoint."""
+    source_net = build_test_network()
+    source_mcts = MCTS(network=source_net, action_space_size=9)
+    source_mcts.gamma = 0.99
+    source_mcts.pb_c_base = 19652.0
+    source_mcts.pb_c_init = 1.25
+    source_mcts.root_dirichlet_alpha = 0.0277
+    source_mcts.root_exploration_fraction = 0.25
+
+    source_params = _all_network_parameters(source_net)
+    optimizer = torch.optim.AdamW(source_params, lr=5e-4)
+    loss = sum(p.sum() for p in source_params)
+    loss.backward()
+    optimizer.step()
+
+    eval_stats = {"win": 9, "tie": 0, "lose": 1, "win_percentage": 0.9}
+    save_dir = str(tmp_path / "e2e_ckpts")
+
+    save_checkpoint(
+        mcts=source_mcts,
+        optimizer=optimizer,
+        board_size=(19, 19),
+        eval_stats=eval_stats,
+        model_name="mucaro_e2e",
+        iteration=42,
+        save_dir=save_dir,
+        win_length=5,
+        is_restricted=True,
+    )
+
+    ckpt_path = tmp_path / "e2e_ckpts" / "mucaro_e2e-42-90pct.pt"
+    assert ckpt_path.exists()
+
+    target_net = build_test_network()
+    loaded_mcts, loaded_opt_state, metadata = load_checkpoint(
+        str(ckpt_path), network=target_net
+    )
+
+    assert metadata == {
+        "board_size": (19, 19),
+        "iteration": 42,
+        "eval_stats": eval_stats,
+        "win_length": 5,
+        "is_restricted": True,
+    }
+    assert loaded_mcts.gamma == pytest.approx(0.99)
+    assert loaded_mcts.root_dirichlet_alpha == pytest.approx(0.0277)
+
+    for subnet_name in (
+        "h_network",
+        "f_network",
+        "g_network",
+        "projector_network",
+        "predictor_network",
+    ):
+        src_state = getattr(source_net, subnet_name).state_dict()
+        dst_state = getattr(loaded_mcts.network, subnet_name).state_dict()
+        for key in src_state:
+            assert torch.equal(src_state[key], dst_state[key])
+
+    restored_opt = torch.optim.AdamW(
+        _all_network_parameters(loaded_mcts.network), lr=1e-3
+    )
+    restored_opt.load_state_dict(loaded_opt_state)
+    assert restored_opt.param_groups[0]["lr"] == pytest.approx(5e-4)
 
 
 def test_load_checkpoint_file_not_found():

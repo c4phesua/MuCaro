@@ -6,7 +6,7 @@ from mcts.tree import MCTS
 from model.network import MuCaroNetwork
 
 
-def save_checkpoint(mcts: MCTS, optimizer, board_size, eval_stats, model_name, iteration, save_dir, win_length):
+def save_checkpoint(mcts: MCTS, optimizer, board_size, eval_stats, model_name, iteration, save_dir, win_length, is_restricted):
     os.makedirs(save_dir, exist_ok=True)
 
     checkpoint = {
@@ -21,6 +21,7 @@ def save_checkpoint(mcts: MCTS, optimizer, board_size, eval_stats, model_name, i
         'action_space_size': mcts.action_space_size,
         'board_size': board_size,
         'win_length': win_length,
+        'is_restricted': is_restricted,
         'gamma': mcts.gamma,
         'pb_c_base': mcts.pb_c_base,
         'pb_c_init': mcts.pb_c_init,
@@ -39,6 +40,8 @@ def load_checkpoint(path: str, network: MuCaroNetwork):
     mcts.network.h_network.load_state_dict(checkpoint["h_network_state"])
     mcts.network.f_network.load_state_dict(checkpoint["f_network_state"])
     mcts.network.g_network.load_state_dict(checkpoint["g_network_state"])
+    network.projector_network.load_state_dict(checkpoint["projector_network_state"])
+    network.predictor_network.load_state_dict(checkpoint["predictor_network_state"])
     mcts.gamma = checkpoint["gamma"]
     mcts.pb_c_base = checkpoint["pb_c_base"]
     mcts.pb_c_init = checkpoint["pb_c_init"]
@@ -49,5 +52,6 @@ def load_checkpoint(path: str, network: MuCaroNetwork):
         'board_size': checkpoint["board_size"],
         'iteration': checkpoint['iteration'],
         'eval_stats': checkpoint['eval_stats'],
-        'win_length': checkpoint['win_length']
+        'win_length': checkpoint['win_length'],
+        'is_restricted': checkpoint['is_restricted'],
     }

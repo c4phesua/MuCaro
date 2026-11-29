@@ -49,6 +49,7 @@ class DummyEnv:
         self.m = 3
         self.legal_mask = [True] * self.action_space_size
         self.get_legal_mask_calls = 0
+        self.is_restricted = False
 
     def reset(self):
         self.step_count = 0
@@ -1422,6 +1423,7 @@ def test_save_checkpoint_creates_file_and_correct_dict(mock_makedirs, mock_torch
         iteration=42,
         save_dir="./dummy_checkpoints",
         win_length=trainer.env.m,
+        is_restricted=trainer.env.is_restricted
     )
 
     mock_makedirs.assert_called_once_with("./dummy_checkpoints", exist_ok=True)
@@ -1474,6 +1476,7 @@ def test_run_loop_triggers_save_checkpoint_after_eval(mock_save_checkpoint, trai
         iteration=2,
         save_dir="./out_checkpoints",
         win_length=3,
+        is_restricted = False
     )
 
 
