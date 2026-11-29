@@ -103,7 +103,7 @@ def test_cal_distribution(mcts_env):
     dist = mcts.cal_distribution(root, num_simulations=100)
 
     assert len(dist) == action_space_size
-    assert all(isinstance(p, float) for p in dist)
+    assert all(isinstance(p, np.float32) for p in dist)
     assert math.isclose(sum(dist), 1.0, abs_tol=1e-6)
     assert dist[0] == 0.1
     assert dist[3] == 0.2
