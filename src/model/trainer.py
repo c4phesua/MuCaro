@@ -69,6 +69,7 @@ class MuCaroTrainer:
         step = 0
         # flag to check if there is an invalid move was played
         is_game_aborted = False
+        rng = np.random.default_rng()
 
         while not done:
             pi = mcts.simulate(
@@ -78,7 +79,7 @@ class MuCaroTrainer:
                 valid_mask=env.get_legal_mask() if self.use_valid_mask else None
             )
             if step < self.temp_threshold:
-                action = int(np.random.choice(len(pi), p=pi))
+                action = int(rng.choice(len(pi), p=pi))
             else:
                 action = int(np.argmax(pi))
             reward = 0
