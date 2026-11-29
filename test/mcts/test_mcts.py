@@ -63,7 +63,7 @@ def mcts_env():
 
 
 # ==========================================
-# 3. TEST CASES
+# 3. NODE & INITIALIZATION TESTS
 # ==========================================
 def test_initialization(mcts_env):
     """Verify MCTS default hyperparameters and action space size."""
@@ -73,86 +73,166 @@ def test_initialization(mcts_env):
     assert mcts.gamma == 1.0
 
 
+def test_node_slots_and_value():
+    """Verify Node uses __slots__ (no __dict__) and computes mean value safely."""
+    node = Node(action=4)
+    assert not hasattr(node, "__dict__")
+    assert node.action == 4
+    assert node.children == {}
+    assert node.value() == 0.0
+
+    node.visit_count = 4
+    node.value_sum = -2.0
+    assert math.isclose(node.value(), -0.5, abs_tol=1e-6)
+
+
+# ==========================================
+# 4. UNIT TESTS FOR MCTS METHODS
+# ==========================================
 def test_cal_distribution(mcts_env):
-    """Verify visit count normalization across root children."""
+    """Verify visit count normalization across lazily created root children."""
     mcts, action_space_size = mcts_env
-    root = Node(action=-1, action_space_size=action_space_size)
+    root = Node(action=-1)
 
     # Populate visit counts (total = 10 + 20 + 70 = 100)
-    root.children[0] = Node(action=0, action_space_size=action_space_size)
-    root.children[0].visit_count = 10
-
-    root.children[3] = Node(action=3, action_space_size=action_space_size)
-    root.children[3].visit_count = 20
-
-    root.children[8] = Node(action=8, action_space_size=action_space_size)
-    root.children[8].visit_count = 70
+    for action, visits in [(0, 10), (3, 20), (8, 70)]:
+        child = Node(action=action)
+        child.visit_count = visits
+        root.children[action] = child
 
     dist = mcts.cal_distribution(root, num_simulations=100)
 
     assert len(dist) == action_space_size
+    assert all(isinstance(p, float) for p in dist)
     assert math.isclose(sum(dist), 1.0, abs_tol=1e-6)
     assert dist[0] == 0.1
     assert dist[3] == 0.2
     assert dist[8] == 0.7
-    assert dist[1] == 0.0  # Unexpanded/unvisited node must have 0.0 probability
+    assert dist[1] == 0.0  # Unexpanded/unvisited action must have 0.0 probability
 
 
-def test_add_exploration_noise_with_masked_children(mcts_env):
-    """Ensure Dirichlet noise is applied strictly to valid (non-None) children."""
+def test_add_exploration_noise_with_valid_mask(mcts_env):
+    """Ensure Dirichlet noise is applied strictly to valid indices in children_priors."""
+    np.random.seed(42)
     mcts, action_space_size = mcts_env
-    root = Node(action=-1, action_space_size=action_space_size)
+    root = Node(action=-1)
 
     valid_indices = [0, 2, 5, 8]
-    exact_prior = 1.0 / len(valid_indices)
-    for i in valid_indices:
-        root.children[i] = Node(action=i, action_space_size=action_space_size, prior=exact_prior)
+    mask = np.zeros(action_space_size, dtype=bool)
+    mask[valid_indices] = True
+    root.valid_mask = mask
 
-    old_priors = [root.children[i].prior for i in valid_indices]
+    priors = np.zeros(action_space_size, dtype=np.float32)
+    priors[valid_indices] = 1.0 / len(valid_indices)
+    root.children_priors = priors.copy()
+
     mcts.add_exploration_noise(root)
-    new_priors = [root.children[i].prior for i in valid_indices]
 
-    # Invalid children must remain None
+    # Masked-out priors must remain strictly 0.0
     for i in range(action_space_size):
         if i not in valid_indices:
-            assert root.children[i] is None
+            assert root.children_priors[i] == 0.0
 
     # Valid priors must be perturbed and still sum to 1.0
-    assert old_priors != new_priors
-    assert math.isclose(sum(new_priors), 1.0, abs_tol=1e-5)
+    assert not np.allclose(root.children_priors[valid_indices], priors[valid_indices])
+    assert math.isclose(float(root.children_priors.sum()), 1.0, abs_tol=1e-5)
 
 
-def test_select_child_and_ucb(mcts_env):
-    """Verify UCB scoring assigns -inf to None children and selects valid ones."""
+def test_add_exploration_noise_without_mask(mcts_env):
+    """Ensure Dirichlet noise perturbs all priors and preserves sum == 1.0 when mask is None."""
+    np.random.seed(42)
     mcts, action_space_size = mcts_env
-    root = Node(action=-1, action_space_size=action_space_size)
+    root = Node(action=-1)
+    root.valid_mask = None
+
+    initial_priors = np.full(action_space_size, 1.0 / action_space_size, dtype=np.float32)
+    root.children_priors = initial_priors.copy()
+
+    mcts.add_exploration_noise(root)
+
+    assert not np.allclose(root.children_priors, initial_priors)
+    assert math.isclose(float(root.children_priors.sum()), 1.0, abs_tol=1e-5)
+
+
+def test_ucb_scores_math_and_masking(mcts_env):
+    """
+    Verify vectorized UCB calculation for visited children, unvisited valid actions,
+    and -inf assignment for masked-out actions.
+    """
+    mcts, action_space_size = mcts_env
+    root = Node(action=-1)
     root.visit_count = 10
+    root.valid_mask = np.array(
+        [False, True, True, False, True, False, False, False, False], dtype=bool
+    )
+    root.children_priors = np.array(
+        [0.0, 0.2, 0.3, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], dtype=np.float32
+    )
     minmax_norm = MinMaxStats(-1, 1)
 
-    # Create two valid child nodes
-    child1 = Node(action=2, action_space_size=action_space_size, prior=0.5)
-    child1.visit_count = 5
-    child1.reward = 1.0
-    child1.value_sum = 2.5
+    # Action 2 is visited; actions 1 and 4 are valid but not yet lazily expanded
+    visited_child = Node(action=2)
+    visited_child.visit_count = 4
+    visited_child.reward = 1.0
+    visited_child.value_sum = 2.0  # value() == 0.5 -> q_raw = 1.0 - 1.0 * 0.5 = 0.5
+    root.children[2] = visited_child
 
-    child2 = Node(action=6, action_space_size=action_space_size, prior=0.5)
-    child2.visit_count = 1
-    child2.reward = 0.0
-    child2.value_sum = -0.5
-
-    root.children[2] = child1
-    root.children[6] = child2
-
-    # Unexpanded actions must score -inf
     scores = mcts.ucb_scores(root, minmax_norm)
-    assert scores[0] == float("-inf")
-    assert scores[1] == float("-inf")
 
-    selected_child = mcts.select_child(root, minmax_norm)
-    assert selected_child is not None
-    assert selected_child.action in [2, 6]
+    assert isinstance(scores, np.ndarray)
+    assert scores.shape == (action_space_size,)
+
+    # Invalid actions must score -inf
+    for idx, is_valid in enumerate(root.valid_mask):
+        if not is_valid:
+            assert np.isneginf(scores[idx])
+        else:
+            assert np.isfinite(scores[idx])
+
+    # Verify exact math for visited (action 2) and unvisited (action 4)
+    sqrt_n = math.sqrt(root.visit_count)
+    c = math.log((root.visit_count + mcts.pb_c_base + 1) / mcts.pb_c_base) + mcts.pb_c_init
+
+    expected_visited = minmax_norm.normalize(0.5) + c * 0.3 * (sqrt_n / (1 + 4))
+    expected_unvisited = minmax_norm.normalize(0.0) + c * 0.5 * sqrt_n
+
+    assert math.isclose(float(scores[2]), expected_visited, rel_tol=1e-5)
+    assert math.isclose(float(scores[4]), expected_unvisited, rel_tol=1e-5)
 
 
+def test_select_child_lazy_allocation_and_reuse(mcts_env):
+    """Verify select_child lazily allocates only the chosen Node and reuses it afterward."""
+    mcts, action_space_size = mcts_env
+    minmax_norm = MinMaxStats(-1, 1)
+
+    root = Node(action=-1)
+    root.visit_count = 1
+    priors = np.full(action_space_size, 0.01, dtype=np.float32)
+    priors[3] = 0.92
+    root.children_priors = priors
+
+    assert len(root.children) == 0
+
+    # First selection: lazily creates Node(action=3)
+    first_selected = mcts.select_child(root, minmax_norm)
+    assert first_selected.action == 3
+    assert first_selected.visit_count == 0
+    assert list(root.children.keys()) == [3]
+    assert root.children[3] is first_selected
+
+    # Give action 3 a strong positive Q-value so it stays optimal on the next selection
+    first_selected.visit_count = 1
+    first_selected.reward = 1.0
+    first_selected.value_sum = -1.0
+
+    second_selected = mcts.select_child(root, minmax_norm)
+    assert second_selected is first_selected
+    assert len(root.children) == 1
+
+
+# ==========================================
+# 5. END-TO-END SIMULATION TESTS
+# ==========================================
 def test_full_simulate_workflow_without_mask(mcts_env):
     """Verify full MCTS simulation when valid_mask is omitted (None)."""
     mcts, action_space_size = mcts_env
@@ -205,7 +285,6 @@ def test_simulate_mask_overrides_overwhelming_prior_logits():
     extreme logits (+100.0) for those invalid actions.
     """
     action_space_size = 9
-    # Network strongly favors occupied actions 1 and 7
     biased_logits = torch.tensor([[0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0]])
     mock_net = MockMuCaroNetwork(action_space_size, custom_logits=biased_logits)
     mcts = MCTS(network=mock_net, action_space_size=action_space_size)
@@ -346,7 +425,6 @@ def test_policy_zero_on_false_mask_when_valid_logits_are_strongly_negative():
     action_space_size = 9
     valid_mask = [True, False, False, False, True, False, False, False, False]
 
-    # Legal actions (0, 4) have -50.0 logits; all illegal actions have +10.0 logits
     logits = torch.full((1, action_space_size), 10.0)
     logits[0, 0] = -50.0
     logits[0, 4] = -50.0
