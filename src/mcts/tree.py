@@ -60,9 +60,10 @@ class MCTS:
             return self.cal_distribution(root, num_simulations=num_simulations)
 
     def cal_distribution(self, root: Node, num_simulations):
-        distribution = [0.0] * self.action_space_size
+        distribution = np.zeros(self.action_space_size, dtype=np.float64)
         for child in root.children.values():
-            distribution[child.action] = child.visit_count / num_simulations
+            distribution[child.action] = child.visit_count
+        distribution = distribution / num_simulations
         return distribution
 
     def select_child(self, parent: Node, min_max_stats: MinMaxStats):

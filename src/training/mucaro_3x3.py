@@ -1,3 +1,5 @@
+import threading
+
 import torch
 
 from environment.caro import Board
@@ -10,7 +12,20 @@ MODEL_NAME = "3x3"
 GAMMA = 0.99
 torch.set_default_device('cuda')
 
+
+def set_global_default_device(device: str = "cuda"):
+    torch.set_default_device(device)
+    orig_run = threading.Thread.run
+
+    def _run_with_device(self, *args, **kwargs):
+        torch.set_default_device(device)
+        return orig_run(self, *args, **kwargs)
+
+    threading.Thread.run = _run_with_device
+
+
 if __name__ == '__main__':
+    set_global_default_device()
     mu_network = get_mucaro_3x3_network()
     mu_network.h_network.summary()
     mu_network.f_network.summary()
