@@ -1,5 +1,7 @@
+import copy
 import random
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Dict, List, Tuple
 
@@ -11,6 +13,7 @@ from torch.nn.utils import clip_grad_norm_
 from environment.caro import Board
 from mcts.tree import MCTS
 from model.network import MuCaroNetwork
+from model.proxy import BatchInferenceProxy
 from model.utils import save_checkpoint
 
 
@@ -58,9 +61,8 @@ class MuCaroTrainer:
         self.network.projector_network.train()
         self.network.predictor_network.train()
 
-    def self_play_game(self) -> Dict[str, list]:
-        self._set_eval_mode()
-        obs = self.env.reset()['next_state']
+    def self_play_game(self, env: Board, mcts: MCTS) -> Dict[str, list]:
+        obs = env.reset()['next_state']
         done: bool = False
 
         observations, actions, rewards, policies = [], [], [], []
@@ -69,11 +71,11 @@ class MuCaroTrainer:
         is_game_aborted = False
 
         while not done:
-            pi = self.mcts.simulate(
+            pi = mcts.simulate(
                 current_state=obs,
                 num_simulations=self.num_simulations,
                 is_training=True,
-                valid_mask=self.env.get_legal_mask() if self.use_valid_mask else None
+                valid_mask=env.get_legal_mask() if self.use_valid_mask else None
             )
             if step < self.temp_threshold:
                 action = int(np.random.choice(len(pi), p=pi))
@@ -81,7 +83,7 @@ class MuCaroTrainer:
                 action = int(np.argmax(pi))
             reward = 0
             try:
-                result = self.env.play(action)
+                result = env.play(action)
                 next_obs = result['next_state']
                 done = result['done']
                 if done and result['winner'] == -1:  # tie
@@ -213,15 +215,29 @@ class MuCaroTrainer:
             games_per_iter: int = 10,
             train_steps_per_iter: int = 20,
             min_buffer_size: int = 20,
+            num_workers: int = 8
     ) -> List[Dict[str, float]]:
         """Main training loop: Self-Play -> Replay Buffer -> Gradient Updates."""
         history = []
 
         for iteration in range(1, num_iterations + 1):
+            workers = min(num_workers, games_per_iter)
+            self._set_eval_mode()
             # 1. Self-play data collection
-            for _ in range(games_per_iter):
-                game_data = self.self_play_game()
-                self.replay_buffer.append(game_data)
+            with BatchInferenceProxy(self.network, max_batch_size=workers) as proxy:
+                proxy_mcts = copy.copy(self.mcts)
+                proxy_mcts.network = proxy
+
+                def _play_one(_):
+                    with proxy.worker():
+                        return self.self_play_game(
+                            env=copy.deepcopy(self.env),
+                            mcts=proxy_mcts
+                        )
+
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    games = list(executor.map(_play_one, range(games_per_iter)))
+            self.replay_buffer.extend(games)
 
             if len(self.replay_buffer) < min_buffer_size:
                 continue
