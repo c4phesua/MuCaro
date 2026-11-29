@@ -1,5 +1,9 @@
-import math
 import os
+
+os.environ.setdefault("KERAS_BACKEND", "torch")
+
+import math
+import threading
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -7,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from model.proxy import BatchInferenceProxy
 from model.trainer import MuCaroTrainer
 from model.utils import save_checkpoint
 
@@ -17,7 +22,7 @@ from model.utils import save_checkpoint
 
 class DummyEnv:
     """
-    Configurable dummy environment matching the Board contract:
+    Configurable, deepcopy-safe dummy environment matching the Board contract:
     - Returns torch.Tensor for 'next_state' (compatible with torch.stack in sample_batch).
     - Tracks legal moves via get_legal_mask() and updates mask state on play().
     - Supports decisive wins (winner > 0), ties (winner == -1), invalid moves (ValueError),
@@ -25,13 +30,13 @@ class DummyEnv:
     """
 
     def __init__(
-            self,
-            obs_shape=(2, 9),
-            action_space_size=9,
-            max_steps=5,
-            outcome_winner=1,
-            raise_unexpected_error=False,
-            enforce_unique_moves=False,
+        self,
+        obs_shape=(2, 9),
+        action_space_size=9,
+        max_steps=5,
+        outcome_winner=1,
+        raise_unexpected_error=False,
+        enforce_unique_moves=False,
     ):
         self.obs_shape = obs_shape
         self.action_space_size = action_space_size
@@ -48,7 +53,7 @@ class DummyEnv:
     def reset(self):
         self.step_count = 0
         self.legal_mask = [True] * self.action_space_size
-        return {'next_state': torch.zeros(self.obs_shape, dtype=torch.float32)}
+        return {"next_state": torch.zeros(self.obs_shape, dtype=torch.float32)}
 
     def get_legal_mask(self):
         self.get_legal_mask_calls += 1
@@ -71,37 +76,77 @@ class DummyEnv:
         winner = self.outcome_winner if done else 0
 
         return {
-            'next_state': torch.full(self.obs_shape, float(self.step_count), dtype=torch.float32),
-            'done': done,
-            'winner': winner
+            "next_state": torch.full(self.obs_shape, float(self.step_count), dtype=torch.float32),
+            "done": done,
+            "winner": winner,
         }
 
 
 class DummyMCTS:
-    """Dummy MCTS returning a valid probability distribution over legal actions."""
+    """
+    Thread-safe dummy MCTS returning a float64 probability distribution over legal actions.
+    """
 
-    def __init__(self, action_space_size=9):
+    def __init__(self, action_space_size=9, network=None):
         self.action_space_size = action_space_size
+        self.network = network
         self.call_history = []
+        self._lock = threading.Lock()
 
     def simulate(self, current_state, num_simulations, is_training, valid_mask=None):
-        self.call_history.append({
-            "state_shape": tuple(current_state.shape),
-            "state_dtype": current_state.dtype,
-            "num_simulations": num_simulations,
-            "is_training": is_training,
-            "valid_mask": list(valid_mask) if valid_mask is not None else None,
-        })
+        with self._lock:
+            self.call_history.append({
+                "state_shape": tuple(current_state.shape),
+                "state_dtype": current_state.dtype,
+                "num_simulations": num_simulations,
+                "is_training": is_training,
+                "valid_mask": list(valid_mask) if valid_mask is not None else None,
+            })
+
         if valid_mask is not None:
             mask_arr = np.asarray(valid_mask, dtype=bool)
-            pi = np.where(mask_arr, 1.0, 0.0).astype(np.float32)
-            total = np.sum(pi)
+            pi = np.where(mask_arr, 1.0, 0.0).astype(np.float64)
+            total = pi.sum()
             if total > 0:
                 pi /= total
             else:
-                pi = np.ones(self.action_space_size, dtype=np.float32) / self.action_space_size
+                pi = np.full(self.action_space_size, 1.0 / self.action_space_size, dtype=np.float64)
         else:
-            pi = np.ones(self.action_space_size, dtype=np.float32) / self.action_space_size
+            pi = np.full(self.action_space_size, 1.0 / self.action_space_size, dtype=np.float64)
+        return pi
+
+
+class ProxyAwareDummyMCTS(DummyMCTS):
+    """
+    Dummy MCTS that actively invokes self.network.initial_inference() and
+    self.network.recurrent_inference() to exercise BatchInferenceProxy end-to-end.
+    """
+
+    def simulate(self, current_state, num_simulations, is_training, valid_mask=None):
+        obs = current_state.unsqueeze(0)
+        hidden, policy_logits, _ = self.network.initial_inference(obs, training=False)
+        action_tensor = torch.tensor([0], dtype=torch.long)
+        self.network.recurrent_inference(hidden, action_tensor, training=False)
+
+        with self._lock:
+            self.call_history.append({
+                "network_type": type(self.network).__name__,
+                "policy_shape": tuple(policy_logits.shape),
+                "num_simulations": num_simulations,
+                "is_training": is_training,
+                "valid_mask": list(valid_mask) if valid_mask is not None else None,
+            })
+
+        if valid_mask is not None:
+            mask_arr = np.asarray(valid_mask, dtype=bool)
+            pi = np.where(mask_arr, 1.0, 0.0).astype(np.float64)
+            total = pi.sum()
+            if total > 0:
+                pi /= total
+            else:
+                pi = np.full(self.action_space_size, 1.0 / self.action_space_size, dtype=np.float64)
+        else:
+            pi = np.full(self.action_space_size, 1.0 / self.action_space_size, dtype=np.float64)
         return pi
 
 
@@ -132,9 +177,13 @@ class DummyNetwork(nn.Module):
         self.projector_network = MagicMock(side_effect=self._proj_forward)
         self.predictor_network = MagicMock(side_effect=self._pred_forward)
 
+        # Counters for verifying proxy-batched inference calls
+        self.init_batch_sizes = []
+        self.rec_batch_sizes = []
+
     def _h_forward(self, obs, training=False):
         batch_size = obs.shape[0]
-        obs_mean = obs.view(batch_size, -1).mean(dim=-1, keepdim=True) + 1.0
+        obs_mean = obs.reshape(batch_size, -1).mean(dim=-1, keepdim=True) + 1.0
         return obs_mean.expand(batch_size, self.hidden_dim) * self.h_param
 
     def _proj_forward(self, hidden_state, training=False):
@@ -148,6 +197,7 @@ class DummyNetwork(nn.Module):
 
     def initial_inference(self, obs, training=False):
         batch_size = obs.shape[0]
+        self.init_batch_sizes.append(batch_size)
         hidden_state = self._h_forward(obs, training=training)
         pred_policies = hidden_state.mean(dim=-1, keepdim=True).expand(
             batch_size, self.action_space_size
@@ -157,6 +207,7 @@ class DummyNetwork(nn.Module):
 
     def recurrent_inference(self, hidden_state, action, training=False):
         batch_size = hidden_state.shape[0]
+        self.rec_batch_sizes.append(batch_size)
         next_hidden = (hidden_state + 0.1) * self.g_param
         pred_reward = next_hidden.mean(dim=-1, keepdim=True) * self.g_param
         pred_policies = next_hidden.mean(dim=-1, keepdim=True).expand(
@@ -186,8 +237,8 @@ def trainer():
     torch.manual_seed(42)
 
     env = DummyEnv(obs_shape=(2, 9), action_space_size=9, max_steps=5, outcome_winner=1)
-    mcts = DummyMCTS(action_space_size=9)
     network = DummyNetwork(action_space_size=9)
+    mcts = DummyMCTS(action_space_size=9, network=network)
 
     return MuCaroTrainer(
         env=env,
@@ -200,7 +251,7 @@ def trainer():
         num_simulations=10,
         discount=0.9,
         lr=1e-2,
-        temp_threshold=3
+        temp_threshold=3,
     )
 
 
@@ -209,28 +260,24 @@ def mock_evaluator():
     """Provides a mocked evaluator function that returns a dummy result."""
     evaluator = MagicMock()
     evaluator.return_value = {
-        'win': 8,
-        'lose': 2,
-        'invalid': 1,
-        'tie': 0,
-        'win_percentage': 0.8
+        "win": 8,
+        "lose": 2,
+        "invalid": 1,
+        "tie": 0,
+        "win_percentage": 0.8,
     }
     return evaluator
 
 
 # ==============================================================================
-# 3. UNIT TESTS (PYTEST)
+# 3. INITIALIZATION & VALID MASK CONFIGURATION TESTS
 # ==============================================================================
-
-# --------------------------------------------------------------------------
-# Initialization & Valid Mask Configuration Tests
-# --------------------------------------------------------------------------
 
 def test_trainer_use_valid_mask_configuration():
     """Verify use_valid_mask defaults to True and can be explicitly disabled."""
     env = DummyEnv()
-    mcts = DummyMCTS()
     network = DummyNetwork()
+    mcts = DummyMCTS(network=network)
 
     default_trainer = MuCaroTrainer(env=env, mcts=mcts, network=network)
     assert default_trainer.use_valid_mask is True
@@ -245,7 +292,7 @@ def test_self_play_passes_legal_mask_when_use_valid_mask_true(trainer):
     and forwards the evolving legal mask to mcts.simulate() at every step.
     """
     trainer.use_valid_mask = True
-    trainer.self_play_game()
+    trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
 
     assert trainer.env.get_legal_mask_calls == 5
     assert len(trainer.mcts.call_history) == 5
@@ -267,7 +314,7 @@ def test_self_play_passes_none_when_use_valid_mask_false(trainer):
     and passes valid_mask=None to mcts.simulate() at every step.
     """
     trainer.use_valid_mask = False
-    trainer.self_play_game()
+    trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
 
     assert trainer.env.get_legal_mask_calls == 0
     assert len(trainer.mcts.call_history) == 5
@@ -280,7 +327,6 @@ def test_self_play_with_valid_mask_prevents_duplicate_illegal_moves():
     Verify end-to-end masked self-play completes a full 9-move board without
     ever re-selecting an occupied cell when enforce_unique_moves=True.
     """
-    np.random.seed(123)
     env = DummyEnv(
         obs_shape=(2, 9),
         action_space_size=9,
@@ -288,8 +334,8 @@ def test_self_play_with_valid_mask_prevents_duplicate_illegal_moves():
         outcome_winner=-1,
         enforce_unique_moves=True,
     )
-    mcts = DummyMCTS(action_space_size=9)
     network = DummyNetwork(action_space_size=9)
+    mcts = DummyMCTS(action_space_size=9, network=network)
     masked_trainer = MuCaroTrainer(
         env=env,
         mcts=mcts,
@@ -298,26 +344,20 @@ def test_self_play_with_valid_mask_prevents_duplicate_illegal_moves():
         temp_threshold=5,
     )
 
-    game_data = masked_trainer.self_play_game()
+    game_data = masked_trainer.self_play_game(env=env, mcts=mcts)
 
     assert len(game_data["actions"]) == 9
     assert len(set(game_data["actions"])) == 9
     assert game_data["rewards"][-1] == 0.0  # Clean tie, no -1.0 invalid-move penalty
 
 
-# --------------------------------------------------------------------------
-# Self-Play Tests
-# --------------------------------------------------------------------------
+# ==============================================================================
+# 4. SELF-PLAY GAME TESTS
+# ==============================================================================
 
 def test_self_play_game_win_and_alternating_discount(trainer):
     """Verify reward assignment and alternating zero-sum value discounting on a win."""
-    game_data = trainer.self_play_game()
-
-    trainer.network.h_network.eval.assert_called()
-    trainer.network.f_network.eval.assert_called()
-    trainer.network.g_network.eval.assert_called()
-    trainer.network.projector_network.eval.assert_called()
-    trainer.network.predictor_network.eval.assert_called()
+    game_data = trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
 
     assert len(game_data["observations"]) == 5
     assert len(game_data["actions"]) == 5
@@ -337,8 +377,8 @@ def test_self_play_game_win_and_alternating_discount(trainer):
 
 def test_self_play_game_tie_outcome(trainer):
     """Verify tie outcome (winner == -1) produces 0.0 rewards and 0.0 values throughout."""
-    trainer.env = DummyEnv(obs_shape=(2, 9), max_steps=4, outcome_winner=-1)
-    game_data = trainer.self_play_game()
+    tie_env = DummyEnv(obs_shape=(2, 9), max_steps=4, outcome_winner=-1)
+    game_data = trainer.self_play_game(env=tie_env, mcts=trainer.mcts)
 
     assert len(game_data["observations"]) == 4
     assert game_data["rewards"] == [0.0, 0.0, 0.0, 0.0]
@@ -347,8 +387,11 @@ def test_self_play_game_tie_outcome(trainer):
 
 def test_self_play_game_aborted_first_step(trainer):
     """Verify immediate game abort when an illegal move occurs on the first step."""
-    with patch('numpy.random.choice', return_value=999):
-        game_data = trainer.self_play_game()
+    mock_rng = MagicMock()
+    mock_rng.choice.return_value = 999
+
+    with patch("numpy.random.default_rng", return_value=mock_rng):
+        game_data = trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
 
     assert len(game_data["observations"]) == 1
     assert game_data["actions"] == [999]
@@ -361,9 +404,12 @@ def test_self_play_game_aborted_mid_game_does_not_backpropagate_penalty(trainer)
     Verify mid-game illegal move assigns -1.0 only to the offending step
     and leaves prior valid steps at 0.0 (no alternating backup when aborted).
     """
-    trainer.env = DummyEnv(obs_shape=(2, 9), max_steps=10, outcome_winner=1)
-    with patch('numpy.random.choice', side_effect=[0, 1, 999]):
-        game_data = trainer.self_play_game()
+    long_env = DummyEnv(obs_shape=(2, 9), max_steps=10, outcome_winner=1)
+    mock_rng = MagicMock()
+    mock_rng.choice.side_effect = [0, 1, 999]
+
+    with patch("numpy.random.default_rng", return_value=mock_rng):
+        game_data = trainer.self_play_game(env=long_env, mcts=trainer.mcts)
 
     assert len(game_data["observations"]) == 3
     assert game_data["rewards"] == [0.0, 0.0, -1.0]
@@ -372,31 +418,53 @@ def test_self_play_game_aborted_mid_game_does_not_backpropagate_penalty(trainer)
 
 def test_self_play_temperature_threshold_behavior(trainer):
     """
-    Verify action selection uses stochastic sampling when step < temp_threshold
-    and deterministic argmax when step >= temp_threshold.
+    Verify action selection uses local rng.choice when step < temp_threshold
+    and deterministic np.argmax when step >= temp_threshold.
     """
     trainer.temp_threshold = 2
-    trainer.env = DummyEnv(obs_shape=(2, 9), max_steps=4, outcome_winner=1)
+    env = DummyEnv(obs_shape=(2, 9), max_steps=4, outcome_winner=1)
 
-    with patch('numpy.random.choice', return_value=2) as mock_choice, \
-            patch('numpy.argmax', return_value=5) as mock_argmax:
-        game_data = trainer.self_play_game()
+    mock_rng = MagicMock()
+    mock_rng.choice.return_value = 2
 
-    assert mock_choice.call_count == 2
+    with patch("numpy.random.default_rng", return_value=mock_rng),             patch("numpy.argmax", return_value=5) as mock_argmax:
+        game_data = trainer.self_play_game(env=env, mcts=trainer.mcts)
+
+    assert mock_rng.choice.call_count == 2
     assert mock_argmax.call_count == 2
     assert game_data["actions"] == [2, 2, 5, 5]
 
 
 def test_self_play_reraises_unexpected_exception(trainer):
     """Ensure non-ValueError exceptions from the environment are not swallowed."""
-    trainer.env = DummyEnv(obs_shape=(2, 9), raise_unexpected_error=True)
-    with pytest.raises(RuntimeError):
-        trainer.self_play_game()
+    failing_env = DummyEnv(obs_shape=(2, 9), raise_unexpected_error=True)
+    with pytest.raises(RuntimeError, match="Unexpected environment failure"):
+        trainer.self_play_game(env=failing_env, mcts=trainer.mcts)
 
 
-# --------------------------------------------------------------------------
-# Replay Buffer & Batch Sampling Tests
-# --------------------------------------------------------------------------
+def test_self_play_uses_passed_env_and_mcts_without_mutating_trainer_attrs(trainer):
+    """
+    Verify self_play_game(env, mcts) operates strictly on the passed instances,
+    leaving trainer.env and trainer.mcts untouched (critical for parallel workers).
+    """
+    worker_env = DummyEnv(obs_shape=(2, 9), action_space_size=9, max_steps=3, outcome_winner=1)
+    worker_mcts = DummyMCTS(action_space_size=9, network=trainer.network)
+
+    game_data = trainer.self_play_game(env=worker_env, mcts=worker_mcts)
+
+    assert len(game_data["actions"]) == 3
+    assert worker_env.step_count == 3
+    assert len(worker_mcts.call_history) == 3
+
+    # Trainer's own env and mcts must remain completely untouched
+    assert trainer.env.step_count == 0
+    assert trainer.env.get_legal_mask_calls == 0
+    assert len(trainer.mcts.call_history) == 0
+
+
+# ==============================================================================
+# 5. REPLAY BUFFER & BATCH SAMPLING TESTS
+# ==============================================================================
 
 def test_replay_buffer_maxlen_eviction(trainer):
     """Verify replay buffer enforces maxlen and evicts oldest games."""
@@ -416,20 +484,20 @@ def test_sample_batch_shapes_dtypes_and_absorbing_padding(trainer):
     obs_shape = (2, 9)
     obs0 = torch.full(obs_shape, 2.0, dtype=torch.float32)
     obs1 = torch.full(obs_shape, 5.0, dtype=torch.float32)
-    pi0 = np.array([1.0] + [0.0] * 8, dtype=np.float32)
-    pi1 = np.array([0.0, 1.0] + [0.0] * 7, dtype=np.float32)
+    pi0 = np.array([1.0] + [0.0] * 8, dtype=np.float64)
+    pi1 = np.array([0.0, 1.0] + [0.0] * 7, dtype=np.float64)
 
     short_game = {
         "observations": [obs0, obs1],
         "actions": [3, 7],
         "rewards": [0.0, 1.0],
         "policies": [pi0, pi1],
-        "values": [-0.9, 1.0]
+        "values": [-0.9, 1.0],
     }
     for _ in range(6):
         trainer.replay_buffer.append(short_game)
 
-    with patch('random.randint', return_value=0):
+    with patch("random.randint", return_value=0):
         obs_b, act_b, pol_b, val_b, rew_b, mask_b = trainer.sample_batch()
 
     assert obs_b.shape == (4, 4, *obs_shape)
@@ -455,9 +523,9 @@ def test_sample_batch_shapes_dtypes_and_absorbing_padding(trainer):
     assert torch.equal(obs_b[0, 3], torch.zeros(obs_shape, dtype=torch.float32))
 
 
-# --------------------------------------------------------------------------
-# Training Step Mathematical & Computation Tests
-# --------------------------------------------------------------------------
+# ==============================================================================
+# 6. TRAINING STEP MATHEMATICAL & COMPUTATION TESTS
+# ==============================================================================
 
 def test_train_step_exact_loss_and_reward_k_minus_1_alignment(trainer):
     """
@@ -487,7 +555,6 @@ def test_train_step_exact_loss_and_reward_k_minus_1_alignment(trainer):
     ], dtype=torch.float32)
 
     consistency_mask = torch.ones((batch_size, 3), dtype=torch.float32)
-
     dummy_w = trainer.network.h_param
 
     def mock_init(x, training=False):
@@ -510,17 +577,17 @@ def test_train_step_exact_loss_and_reward_k_minus_1_alignment(trainer):
         return torch.ones((batch_size, 8)) * dummy_w
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'initial_inference', side_effect=mock_init
+        trainer.network, "initial_inference", side_effect=mock_init
     ), patch.object(
-        trainer.network, 'recurrent_inference', side_effect=mock_rec
+        trainer.network, "recurrent_inference", side_effect=mock_rec
     ), patch.object(
-        trainer.network, 'consistency_project', side_effect=mock_proj
+        trainer.network, "consistency_project", side_effect=mock_proj
     ), patch.object(
-        trainer.network, 'consistency_predict', side_effect=mock_pred
+        trainer.network, "consistency_predict", side_effect=mock_pred
     ):
         metrics = trainer.train_step()
 
@@ -557,11 +624,11 @@ def test_train_step_unroll_action_sequence_alignment(trainer):
         return orig_rec(h, a, training=training)
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'recurrent_inference', side_effect=spy_recurrent
+        trainer.network, "recurrent_inference", side_effect=spy_recurrent
     ):
         trainer.train_step()
 
@@ -585,7 +652,6 @@ def test_train_step_hidden_state_half_gradient_scaling(trainer):
     target_policies = torch.full((1, 3, 9), 1.0 / 9.0, dtype=torch.float32)
     target_values = torch.zeros((1, 3), dtype=torch.float32)
     target_rewards = torch.zeros((1, 3), dtype=torch.float32)
-    # Zero out consistency mask for k >= 1 to isolate reward gradient scaling cleanly
     consistency_mask = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
 
     call_idx = {"step": 0}
@@ -605,13 +671,13 @@ def test_train_step_hidden_state_half_gradient_scaling(trainer):
         return nh, r, p, v
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'initial_inference', side_effect=custom_init
+        trainer.network, "initial_inference", side_effect=custom_init
     ), patch.object(
-        trainer.network, 'recurrent_inference', side_effect=custom_rec
+        trainer.network, "recurrent_inference", side_effect=custom_rec
     ):
         trainer.train_step()
 
@@ -629,9 +695,9 @@ def test_train_step_gradient_clipping_enforced(trainer):
     consistency_mask = torch.ones((4, 4), dtype=torch.float32)
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ):
         trainer.train_step()
 
@@ -650,7 +716,7 @@ def test_train_step_updates_all_networks_with_valid_gradients(trainer):
     - Computes finite scalar losses including consistency_loss.
     - Produces non-zero gradients and updates weights across h, g, f, projector, and predictor.
     """
-    game_data = trainer.self_play_game()
+    game_data = trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
     for _ in range(8):
         trainer.replay_buffer.append(game_data)
 
@@ -670,7 +736,7 @@ def test_train_step_updates_all_networks_with_valid_gradients(trainer):
 
     assert metrics["total_loss"] == pytest.approx(
         metrics["policy_loss"] + metrics["value_loss"] + metrics["reward_loss"] + metrics["consistency_loss"],
-        abs=1e-6
+        abs=1e-6,
     )
 
     assert trainer.network.h_param.grad is not None and trainer.network.h_param.grad.abs().sum() > 0
@@ -692,9 +758,9 @@ def test_train_step_updates_all_networks_with_valid_gradients(trainer):
     trainer.network.predictor_network.train.assert_called()
 
 
-# --------------------------------------------------------------------------
-# SimSiam Consistency Loss (Projector + Predictor) Tests
-# --------------------------------------------------------------------------
+# ==============================================================================
+# 7. SIMSIAM CONSISTENCY LOSS (PROJECTOR + PREDICTOR) TESTS
+# ==============================================================================
 
 @pytest.mark.parametrize(
     "target_vec, expected_loss",
@@ -732,17 +798,17 @@ def test_consistency_loss_exact_cosine_distance_values(trainer, target_vec, expe
         return h * trainer.network.pred_param[0]
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'initial_inference', side_effect=mock_init
+        trainer.network, "initial_inference", side_effect=mock_init
     ), patch.object(
-        trainer.network, 'recurrent_inference', side_effect=mock_rec
+        trainer.network, "recurrent_inference", side_effect=mock_rec
     ), patch.object(
-        trainer.network, 'consistency_project', return_value=target_tensor
+        trainer.network, "consistency_project", return_value=target_tensor
     ), patch.object(
-        trainer.network, 'consistency_predict', side_effect=mock_pred
+        trainer.network, "consistency_predict", side_effect=mock_pred
     ):
         metrics = trainer.train_step()
 
@@ -762,17 +828,12 @@ def test_consistency_loss_masks_padding_steps_and_excludes_step_zero(trainer):
     target_values = torch.zeros((2, 3), dtype=torch.float32)
     target_rewards = torch.zeros((2, 3), dtype=torch.float32)
 
-    # Sample 0: valid at k=0, 1, 2
-    # Sample 1: valid at k=0, 1; PADDED at k=2
-    # Total valid steps for k >= 1 is 3 (NOT 5)
     consistency_mask = torch.tensor([
         [1.0, 1.0, 1.0],
         [1.0, 1.0, 0.0],
     ], dtype=torch.float32)
 
     pred_dir = torch.tensor([[1.0, 0.0], [1.0, 0.0]], dtype=torch.float32)
-    # k=1: Sample 0 orthogonal (loss=0.5), Sample 1 aligned (loss=0.0)
-    # k=2: Sample 0 orthogonal (loss=0.5), Sample 1 opposite (loss=1.0 -> MUST be masked out)
     proj_targets = [
         torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float32),
         torch.tensor([[0.0, 1.0], [-1.0, 0.0]], dtype=torch.float32),
@@ -788,21 +849,20 @@ def test_consistency_loss_masks_padding_steps_and_excludes_step_zero(trainer):
         return h * trainer.network.pred_param[0]
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'initial_inference', side_effect=mock_init
+        trainer.network, "initial_inference", side_effect=mock_init
     ), patch.object(
-        trainer.network, 'recurrent_inference', side_effect=mock_rec
+        trainer.network, "recurrent_inference", side_effect=mock_rec
     ), patch.object(
-        trainer.network, 'consistency_project', side_effect=proj_targets
+        trainer.network, "consistency_project", side_effect=proj_targets
     ), patch.object(
-        trainer.network, 'consistency_predict', side_effect=mock_pred
+        trainer.network, "consistency_predict", side_effect=mock_pred
     ):
         metrics = trainer.train_step()
 
-    # Valid losses: (0.5 + 0.0 + 0.5) / 3 = 1.0 / 3.0
     assert metrics["consistency_loss"] == pytest.approx(1.0 / 3.0, abs=1e-5)
 
 
@@ -823,9 +883,9 @@ def test_consistency_loss_handles_all_padded_future_steps_without_nan(trainer):
     ], dtype=torch.float32)
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ):
         metrics = trainer.train_step()
 
@@ -847,7 +907,7 @@ def test_consistency_simsiam_asymmetric_branch_calls_and_training_flags(trainer)
         torch.full((2, 2, 9), 0.0),
         torch.full((2, 2, 9), 1.0),
         torch.full((2, 2, 9), 2.0),
-    ], dim=1)  # shape: (B=2, K+1=3, 2, 9)
+    ], dim=1)
     actions = torch.zeros((2, 3), dtype=torch.long)
     target_policies = torch.full((2, 3, 9), 1.0 / 9.0, dtype=torch.float32)
     target_values = torch.zeros((2, 3), dtype=torch.float32)
@@ -876,27 +936,23 @@ def test_consistency_simsiam_asymmetric_branch_calls_and_training_flags(trainer)
         return orig_predict(h, training=training)
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'consistency_project', side_effect=spy_project
+        trainer.network, "consistency_project", side_effect=spy_project
     ), patch.object(
-        trainer.network, 'consistency_predict', side_effect=spy_predict
+        trainer.network, "consistency_predict", side_effect=spy_predict
     ):
         trainer.train_step()
 
-    # Both consistency_project and consistency_predict must be called for k=1 and k=2
     assert len(project_calls) == 2
     assert [c["obs_mean"] for c in project_calls] == pytest.approx([1.0, 2.0])
-    # Note: @torch.no_grad() wraps orig_project; inside spy_project outer grad is enabled,
-    # so verify output tensor of consistency_project has requires_grad == False and h_network got training=False
     assert len(predict_calls) == 2
     assert all(c["training"] is True for c in predict_calls)
     assert all(c["grad_enabled"] is True for c in predict_calls)
     assert all(c["requires_grad"] is True for c in predict_calls)
 
-    # Check h_network and projector_network call args for target vs online branches
     h_calls = trainer.network.h_network.call_args_list
     assert len(h_calls) == 2
     assert h_calls[0].kwargs["training"] is False
@@ -904,12 +960,10 @@ def test_consistency_simsiam_asymmetric_branch_calls_and_training_flags(trainer)
     assert h_calls[0].args[0].mean().item() == pytest.approx(1.0)
     assert h_calls[1].args[0].mean().item() == pytest.approx(2.0)
 
-    # projector_network is called 4 times total: k=1 target (False), k=1 online (True), k=2 target (False), k=2 online (True)
     proj_calls = trainer.network.projector_network.call_args_list
     assert len(proj_calls) == 4
     assert [c.kwargs["training"] for c in proj_calls] == [False, True, False, True]
 
-    # predictor_network is called 2 times total (online branch only, training=True)
     pred_calls = trainer.network.predictor_network.call_args_list
     assert len(pred_calls) == 2
     assert [c.kwargs["training"] for c in pred_calls] == [True, True]
@@ -918,10 +972,8 @@ def test_consistency_simsiam_asymmetric_branch_calls_and_training_flags(trainer)
 def test_consistency_simsiam_asymmetric_gradient_flow(trainer):
     """
     Verify SimSiam stop-gradient isolation in train_step():
-    - Online branch (g_network, projector_network, predictor_network) receives non-zero gradients
-      from consistency_loss.
-    - Target branch parameter used exclusively in consistency_project receives ZERO gradient,
-      preventing representation collapse.
+    - Online branch (g_network, projector_network, predictor_network) receives non-zero gradients.
+    - Target branch parameter used exclusively in consistency_project receives ZERO gradient.
     """
     trainer.unroll_steps = 1
     obs = torch.stack([
@@ -942,34 +994,28 @@ def test_consistency_simsiam_asymmetric_gradient_flow(trainer):
         return target_only_h_param.unsqueeze(0).expand(x.shape[0], 8)
 
     def mock_init(x, training=False):
-        # Detach policy/value from g_param/proj_param/pred_param so gradients on those
-        # parameters come strictly from consistency_loss
         h0 = torch.ones((2, 8))
         return h0, torch.zeros((2, 9)), torch.zeros((2, 1))
 
     def mock_rec(h, a, training=False):
-        # Differentiable non-uniform vector w.r.t. g_param
         g_vec = torch.linspace(0.3, 1.0, 8) * trainer.network.g_param
         nh = g_vec.unsqueeze(0).expand(2, 8)
         return nh, torch.zeros((2, 1)), torch.zeros((2, 9)), torch.zeros((2, 1))
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'initial_inference', side_effect=mock_init
+        trainer.network, "initial_inference", side_effect=mock_init
     ), patch.object(
-        trainer.network, 'recurrent_inference', side_effect=mock_rec
+        trainer.network, "recurrent_inference", side_effect=mock_rec
     ), patch.object(
-        trainer.network, 'h_network', side_effect=spy_target_h
+        trainer.network, "h_network", side_effect=spy_target_h
     ):
         trainer.train_step()
 
-    # Target branch parameter must NOT receive gradients
     assert target_only_h_param.grad is None
-
-    # Online branch parameters MUST receive non-zero gradients from consistency_loss
     assert trainer.network.g_param.grad is not None and trainer.network.g_param.grad.abs().sum() > 0
     assert trainer.network.proj_param.grad is not None and trainer.network.proj_param.grad.abs().sum() > 0
     assert trainer.network.pred_param.grad is not None and trainer.network.pred_param.grad.abs().sum() > 0
@@ -988,20 +1034,17 @@ def test_consistency_loss_computed_along_feature_dimension(trainer):
     target_rewards = torch.zeros((2, 2), dtype=torch.float32)
     consistency_mask = torch.ones((2, 2), dtype=torch.float32)
 
-    # Sample 0: pred=[1, 0, 0, 0], target=[1, 0, 0, 0] -> cosine = 1.0 -> loss = 0.0
-    # Sample 1: pred=[0, 1, 0, 0], target=[0, -1, 0, 0] -> cosine = -1.0 -> loss = 1.0
-    # Mean across batch along dim=-1 must be (0.0 + 1.0) / 2 = 0.5
     pred_vecs = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
     target_vecs = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0]], dtype=torch.float32)
 
     with patch.object(
-            trainer,
-            'sample_batch',
-            return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask)
+        trainer,
+        "sample_batch",
+        return_value=(obs, actions, target_policies, target_values, target_rewards, consistency_mask),
     ), patch.object(
-        trainer.network, 'consistency_project', return_value=target_vecs
+        trainer.network, "consistency_project", return_value=target_vecs
     ), patch.object(
-        trainer.network, 'consistency_predict', return_value=pred_vecs * trainer.network.pred_param[0]
+        trainer.network, "consistency_predict", return_value=pred_vecs * trainer.network.pred_param[0]
     ):
         metrics = trainer.train_step()
 
@@ -1009,10 +1052,209 @@ def test_consistency_loss_computed_along_feature_dimension(trainer):
 
 
 # ==============================================================================
-# 4. FULL TRAINING LOOP & EVALUATOR TESTS
+# 8. PARALLEL SELF-PLAY & BATCH INFERENCE PROXY INTEGRATION TESTS
 # ==============================================================================
 
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
+def test_run_loop_parallel_self_play_uses_proxy_and_isolates_env_and_mcts(
+    mock_save_checkpoint, mock_evaluator
+):
+    """
+    End-to-end verification of parallel self-play with BatchInferenceProxy:
+    - All games_per_iter run across threads and route inference through BatchInferenceProxy.
+    - trainer.env is never mutated (each worker gets a deepcopy).
+    - trainer.mcts.network remains the original network (not replaced by the closed proxy).
+    """
+    env = DummyEnv(obs_shape=(2, 9), action_space_size=9, max_steps=4, outcome_winner=1)
+    network = DummyNetwork(action_space_size=9)
+    mcts = ProxyAwareDummyMCTS(action_space_size=9, network=network)
+
+    parallel_trainer = MuCaroTrainer(
+        env=env,
+        mcts=mcts,
+        network=network,
+        use_valid_mask=True,
+        buffer_size=50,
+        batch_size=4,
+        unroll_steps=2,
+        num_simulations=4,
+        discount=1.0,
+        temp_threshold=2,
+    )
+
+    games_per_iter = 6
+    history = parallel_trainer.run(
+        evaluator=mock_evaluator,
+        checkpoint_path="./dummy_checkpoints",
+        model_name="parallel_model",
+        num_iterations=1,
+        games_per_iter=games_per_iter,
+        train_steps_per_iter=1,
+        min_buffer_size=games_per_iter,
+        num_workers=4,
+    )
+
+    assert len(parallel_trainer.replay_buffer) == games_per_iter
+    assert len(history) == 1
+
+    # Every simulation step (6 games * 4 steps = 24) must have called BatchInferenceProxy
+    assert len(mcts.call_history) == games_per_iter * 4
+    assert all(rec["network_type"] == "BatchInferenceProxy" for rec in mcts.call_history)
+
+    # Underlying network must have served all 24 initial + 24 recurrent inferences (plus 1 train_step)
+    assert sum(network.init_batch_sizes) >= games_per_iter * 4
+    assert sum(network.rec_batch_sizes) >= games_per_iter * 4
+
+    # trainer.mcts.network must NOT be polluted by proxy
+    assert parallel_trainer.mcts.network is network
+
+    # trainer.env must remain untouched because workers use copy.deepcopy(self.env)
+    assert parallel_trainer.env.step_count == 0
+    assert parallel_trainer.env.get_legal_mask_calls == 0
+
+
+@pytest.mark.parametrize(
+    "num_workers, games_per_iter, expected_workers",
+    [
+        (8, 3, 3),
+        (4, 10, 4),
+        (2, 2, 2),
+    ],
+)
+@patch("model.trainer.save_checkpoint")
+def test_run_loop_caps_proxy_batch_size_and_executor_workers(
+    mock_save_checkpoint, trainer, num_workers, games_per_iter, expected_workers
+):
+    """Verify run() caps both BatchInferenceProxy max_batch_size and ThreadPoolExecutor workers to min(num_workers, games_per_iter)."""
+    recorded_proxy_max_batch = []
+    recorded_executor_workers = []
+
+    orig_proxy_cls = BatchInferenceProxy
+
+    def spy_proxy(net, max_batch_size=16, max_wait_ms=1.0):
+        recorded_proxy_max_batch.append(max_batch_size)
+        return orig_proxy_cls(net, max_batch_size=max_batch_size, max_wait_ms=max_wait_ms)
+
+    from concurrent.futures import ThreadPoolExecutor as OrigExecutor
+
+    def spy_executor(max_workers=None, *args, **kwargs):
+        recorded_executor_workers.append(max_workers)
+        return OrigExecutor(max_workers=max_workers, *args, **kwargs)
+
+    with patch("model.trainer.BatchInferenceProxy", side_effect=spy_proxy),             patch("model.trainer.ThreadPoolExecutor", side_effect=spy_executor):
+        trainer.run(
+            evaluator=MagicMock(),
+            checkpoint_path="./dummy_checkpoints",
+            model_name="cap_test",
+            num_iterations=1,
+            games_per_iter=games_per_iter,
+            train_steps_per_iter=1,
+            min_buffer_size=100,  # Skip training to isolate self-play setup
+            num_workers=num_workers,
+        )
+
+    assert recorded_proxy_max_batch == [expected_workers]
+    assert recorded_executor_workers == [expected_workers]
+    assert len(trainer.replay_buffer) == games_per_iter
+
+
+@patch("model.trainer.save_checkpoint")
+def test_run_loop_sets_eval_mode_before_starting_self_play(mock_save_checkpoint, trainer):
+    """Verify run() switches all 5 sub-networks to eval mode before self-play starts in every iteration."""
+    active_modes = {"h": None, "f": None, "g": None, "projector": None, "predictor": None}
+    modes_seen_during_self_play = []
+
+    trainer.network.h_network.eval.side_effect = lambda: active_modes.update({"h": "eval"})
+    trainer.network.f_network.eval.side_effect = lambda: active_modes.update({"f": "eval"})
+    trainer.network.g_network.eval.side_effect = lambda: active_modes.update({"g": "eval"})
+    trainer.network.projector_network.eval.side_effect = lambda: active_modes.update({"projector": "eval"})
+    trainer.network.predictor_network.eval.side_effect = lambda: active_modes.update({"predictor": "eval"})
+
+    trainer.network.h_network.train.side_effect = lambda: active_modes.update({"h": "train"})
+    trainer.network.f_network.train.side_effect = lambda: active_modes.update({"f": "train"})
+    trainer.network.g_network.train.side_effect = lambda: active_modes.update({"g": "train"})
+    trainer.network.projector_network.train.side_effect = lambda: active_modes.update({"projector": "train"})
+    trainer.network.predictor_network.train.side_effect = lambda: active_modes.update({"predictor": "train"})
+
+    orig_self_play = trainer.self_play_game
+
+    def spy_self_play(env, mcts):
+        modes_seen_during_self_play.append(active_modes.copy())
+        return orig_self_play(env=env, mcts=mcts)
+
+    with patch.object(trainer, "self_play_game", side_effect=spy_self_play):
+        trainer.run(
+            evaluator=MagicMock(),
+            checkpoint_path="./dummy_checkpoints",
+            model_name="eval_before_sp",
+            num_iterations=2,
+            games_per_iter=2,
+            train_steps_per_iter=1,
+            min_buffer_size=1,
+            num_workers=2,
+        )
+
+    assert len(modes_seen_during_self_play) == 4
+    expected_eval = {"h": "eval", "f": "eval", "g": "eval", "projector": "eval", "predictor": "eval"}
+    assert all(m == expected_eval for m in modes_seen_during_self_play)
+
+
+@patch("model.trainer.save_checkpoint")
+def test_run_loop_registers_each_game_in_proxy_worker_context(mock_save_checkpoint, trainer):
+    """Verify every self-play task enters and exits proxy.worker(), leaving active workers at 0."""
+    worker_enter_count = 0
+    active_counts_inside_game = []
+    proxy_instances = []
+
+    class TrackingProxy(BatchInferenceProxy):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            proxy_instances.append(self)
+
+        def worker(self):
+            nonlocal worker_enter_count
+            cm = super().worker()
+
+            class _TrackedCM:
+                def __enter__(self_cm):
+                    nonlocal worker_enter_count
+                    val = cm.__enter__()
+                    worker_enter_count += 1
+                    return val
+
+                def __exit__(self_cm, exc_type, exc_val, exc_tb):
+                    return cm.__exit__(exc_type, exc_val, exc_tb)
+
+            return _TrackedCM()
+
+    orig_self_play = trainer.self_play_game
+
+    def spy_self_play(env, mcts):
+        active_counts_inside_game.append(proxy_instances[-1]._active_workers)
+        return orig_self_play(env=env, mcts=mcts)
+
+    with patch("model.trainer.BatchInferenceProxy", TrackingProxy),             patch.object(trainer, "self_play_game", side_effect=spy_self_play):
+        trainer.run(
+            evaluator=MagicMock(),
+            checkpoint_path="./dummy_checkpoints",
+            model_name="worker_ctx_test",
+            num_iterations=1,
+            games_per_iter=5,
+            train_steps_per_iter=1,
+            min_buffer_size=100,
+            num_workers=3,
+        )
+
+    assert worker_enter_count == 5
+    assert all(count >= 1 for count in active_counts_inside_game)
+    assert proxy_instances[0]._active_workers == 0
+
+
+# ==============================================================================
+# 9. FULL TRAINING LOOP, EVALUATOR & CHECKPOINT TESTS
+# ==============================================================================
+
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_min_buffer_gating_and_history(mock_save_checkpoint, trainer):
     """Verify run() defers training until min_buffer_size is reached and logs history including consistency_loss."""
     history = trainer.run(
@@ -1022,7 +1264,8 @@ def test_run_loop_min_buffer_gating_and_history(mock_save_checkpoint, trainer):
         num_iterations=3,
         games_per_iter=2,
         train_steps_per_iter=2,
-        min_buffer_size=4
+        min_buffer_size=4,
+        num_workers=2,
     )
 
     assert len(trainer.replay_buffer) == 6
@@ -1036,7 +1279,7 @@ def test_run_loop_min_buffer_gating_and_history(mock_save_checkpoint, trainer):
     assert history[1]["buffer_size"] == 6
 
 
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_triggers_evaluator_at_correct_intervals(mock_save_checkpoint, trainer, mock_evaluator):
     """
     Verify that the evaluator is called exactly at the specified eval_interval,
@@ -1051,7 +1294,8 @@ def test_run_loop_triggers_evaluator_at_correct_intervals(mock_save_checkpoint, 
         num_iterations=4,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=1
+        min_buffer_size=1,
+        num_workers=1,
     )
 
     assert mock_evaluator.call_count == 2
@@ -1059,20 +1303,20 @@ def test_run_loop_triggers_evaluator_at_correct_intervals(mock_save_checkpoint, 
         mcts=trainer.mcts,
         env=trainer.env,
         step_num=10,
-        use_valid_mask=True
+        use_valid_mask=True,
     )
 
     assert len(history) == 4
-    assert history[0]['eval'] is None
-    assert history[1]['eval']['win'] == 8  # Iter 2: Eval triggered
-    assert history[2]['eval'] is None
-    assert history[3]['eval'] is not None  # Iter 4: Eval triggered
+    assert history[0]["eval"] is None
+    assert history[1]["eval"]["win"] == 8  # Iter 2: Eval triggered
+    assert history[2]["eval"] is None
+    assert history[3]["eval"] is not None  # Iter 4: Eval triggered
 
 
 @pytest.mark.parametrize("use_valid_mask", [True, False])
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_forwards_use_valid_mask_to_evaluator(
-        mock_save_checkpoint, trainer, mock_evaluator, use_valid_mask
+    mock_save_checkpoint, trainer, mock_evaluator, use_valid_mask
 ):
     """
     Verify that run() propagates trainer.use_valid_mask (True or False)
@@ -1089,18 +1333,19 @@ def test_run_loop_forwards_use_valid_mask_to_evaluator(
         num_iterations=1,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=1
+        min_buffer_size=1,
+        num_workers=1,
     )
 
     mock_evaluator.assert_called_once_with(
         mcts=trainer.mcts,
         env=trainer.env,
         step_num=15,
-        use_valid_mask=use_valid_mask
+        use_valid_mask=use_valid_mask,
     )
 
 
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_skips_evaluator_when_interval_not_reached(mock_save_checkpoint, trainer, mock_evaluator):
     """
     Verify that the evaluator is entirely skipped if num_iterations
@@ -1115,16 +1360,17 @@ def test_run_loop_skips_evaluator_when_interval_not_reached(mock_save_checkpoint
         num_iterations=3,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=1
+        min_buffer_size=1,
+        num_workers=1,
     )
 
     mock_evaluator.assert_not_called()
     assert len(history) == 3
     for iter_metrics in history:
-        assert iter_metrics['eval'] is None
+        assert iter_metrics["eval"] is None
 
 
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_evaluator_handles_empty_buffer_skips(mock_save_checkpoint, trainer, mock_evaluator):
     """
     Verify that evaluator logic is not executed during iterations that
@@ -1139,7 +1385,8 @@ def test_run_loop_evaluator_handles_empty_buffer_skips(mock_save_checkpoint, tra
         num_iterations=2,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=100
+        min_buffer_size=100,
+        num_workers=1,
     )
 
     mock_evaluator.assert_not_called()
@@ -1147,19 +1394,18 @@ def test_run_loop_evaluator_handles_empty_buffer_skips(mock_save_checkpoint, tra
     assert len(history) == 0
 
 
-@patch('torch.save')
-@patch('os.makedirs')
+@patch("torch.save")
+@patch("os.makedirs")
 def test_save_checkpoint_creates_file_and_correct_dict(mock_makedirs, mock_torch_save, trainer):
     """
     Verify that save_checkpoint correctly structures the state dictionary,
     creates the target directory, and saves the file with the expected filename
     using the updated MCTS parameter signature.
     """
-    eval_stats = {'win': 10, 'tie': 2, 'lose': 8, 'win_percentage': 0.65}
+    eval_stats = {"win": 10, "tie": 2, "lose": 8, "win_percentage": 0.65}
     trainer.optimizer = MagicMock()
     trainer.optimizer.state_dict.return_value = "dummy_opt_state"
 
-    # Attach required attributes to DummyMCTS to prevent AttributeError in save_checkpoint
     trainer.mcts.network = trainer.network
     trainer.mcts.gamma = 0.99
     trainer.mcts.pb_c_base = 19652
@@ -1175,7 +1421,7 @@ def test_save_checkpoint_creates_file_and_correct_dict(mock_makedirs, mock_torch
         model_name="mucaro_test",
         iteration=42,
         save_dir="./dummy_checkpoints",
-        win_length=trainer.env.m
+        win_length=trainer.env.m,
     )
 
     mock_makedirs.assert_called_once_with("./dummy_checkpoints", exist_ok=True)
@@ -1184,18 +1430,18 @@ def test_save_checkpoint_creates_file_and_correct_dict(mock_makedirs, mock_torch
     saved_dict = mock_torch_save.call_args[0][0]
     saved_path = mock_torch_save.call_args[0][1]
 
-    assert saved_dict['iteration'] == 42
-    assert saved_dict['optimizer_state'] == "dummy_opt_state"
-    assert saved_dict['eval_stats']['win_percentage'] == 0.65
-    assert saved_dict['gamma'] == 0.99
-    assert saved_dict['pb_c_base'] == 19652
-    assert 'h_network_state' in saved_dict
+    assert saved_dict["iteration"] == 42
+    assert saved_dict["optimizer_state"] == "dummy_opt_state"
+    assert saved_dict["eval_stats"]["win_percentage"] == 0.65
+    assert saved_dict["gamma"] == 0.99
+    assert saved_dict["pb_c_base"] == 19652
+    assert "h_network_state" in saved_dict
 
     # Verify filename format: 0.65 * 100 = 65 -> 65pct
     assert "mucaro_test-42-65pct.pt" in saved_path.replace("\\", "/")
 
 
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_triggers_save_checkpoint_after_eval(mock_save_checkpoint, trainer, mock_evaluator):
     """
     Verify that run() successfully passes the correct arguments to save_checkpoint
@@ -1213,7 +1459,8 @@ def test_run_loop_triggers_save_checkpoint_after_eval(mock_save_checkpoint, trai
         num_iterations=3,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=1
+        min_buffer_size=1,
+        num_workers=1,
     )
 
     assert mock_save_checkpoint.call_count == 1
@@ -1226,7 +1473,7 @@ def test_run_loop_triggers_save_checkpoint_after_eval(mock_save_checkpoint, trai
         model_name="test_model",
         iteration=2,
         save_dir="./out_checkpoints",
-        win_length=3
+        win_length=3,
     )
 
 
@@ -1247,7 +1494,7 @@ def test_set_eval_and_train_mode_helpers(trainer):
     trainer.network.predictor_network.train.assert_called_once()
 
 
-@patch('model.trainer.save_checkpoint')
+@patch("model.trainer.save_checkpoint")
 def test_run_loop_sets_eval_mode_before_evaluator(mock_save_checkpoint, trainer):
     """
     Verify that run() switches all 5 sub-networks back to eval mode after train_step()
@@ -1271,7 +1518,7 @@ def test_run_loop_sets_eval_mode_before_evaluator(mock_save_checkpoint, trainer)
 
     def spy_evaluator(mcts, env, step_num, use_valid_mask=True):
         modes_during_eval.append(active_modes.copy())
-        return {'win': 5, 'lose': 5, 'invalid': 3, 'tie': 0, 'win_percentage': 0.5}
+        return {"win": 5, "lose": 5, "invalid": 3, "tie": 0, "win_percentage": 0.5}
 
     # Iteration 1: trains only (no eval) -> networks remain in 'train' mode at end of iter
     trainer.run(
@@ -1283,7 +1530,8 @@ def test_run_loop_sets_eval_mode_before_evaluator(mock_save_checkpoint, trainer)
         num_iterations=1,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=1
+        min_buffer_size=1,
+        num_workers=1,
     )
     assert len(modes_during_eval) == 0
     assert active_modes == {"h": "train", "f": "train", "g": "train", "projector": "train", "predictor": "train"}
@@ -1298,15 +1546,16 @@ def test_run_loop_sets_eval_mode_before_evaluator(mock_save_checkpoint, trainer)
         num_iterations=1,
         games_per_iter=1,
         train_steps_per_iter=1,
-        min_buffer_size=1
+        min_buffer_size=1,
+        num_workers=1,
     )
     assert len(modes_during_eval) == 1
     assert modes_during_eval[0] == {"h": "eval", "f": "eval", "g": "eval", "projector": "eval", "predictor": "eval"}
 
 
-# --------------------------------------------------------------------------
-# Learning Rate Scheduling Helper Tests
-# --------------------------------------------------------------------------
+# ==============================================================================
+# 10. LEARNING RATE SCHEDULING HELPER TESTS
+# ==============================================================================
 
 def test_set_lr_updates_optimizer_learning_rate(trainer):
     """Verify set_lr() updates the learning rate in the optimizer's param_groups."""
@@ -1343,7 +1592,7 @@ def test_set_lr_preserves_optimizer_momentum_state(trainer):
     Verify set_lr() modifies learning rates in-place without clearing
     AdamW state buffers (step, exp_avg, exp_avg_sq) accumulated from prior steps.
     """
-    game_data = trainer.self_play_game()
+    game_data = trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
     for _ in range(6):
         trainer.replay_buffer.append(game_data)
 
@@ -1369,7 +1618,7 @@ def test_set_lr_controls_parameter_update_magnitude_in_train_step(trainer):
     Verify set_lr() directly governs weight update magnitude during train_step(),
     including freezing weight updates across all 5 sub-networks when set to 0.0.
     """
-    game_data = trainer.self_play_game()
+    game_data = trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
     for _ in range(6):
         trainer.replay_buffer.append(game_data)
 
