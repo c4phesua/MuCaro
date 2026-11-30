@@ -3,7 +3,7 @@ import random
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 
 import numpy as np
 import torch
@@ -24,6 +24,7 @@ class MuCaroTrainer:
             mcts,
             network,
             use_valid_mask: bool = True,
+            valid_mask_radius: Optional[int] = None,
             buffer_size: int = 10_000,
             batch_size: int = 64,
             unroll_steps: int = 5,
@@ -37,6 +38,7 @@ class MuCaroTrainer:
         self.mcts: MCTS = mcts
         self.network: MuCaroNetwork = network
         self.use_valid_mask = use_valid_mask
+        self.valid_mask_radius = valid_mask_radius
 
         self.replay_buffer: deque = deque(maxlen=buffer_size)
 
@@ -76,7 +78,7 @@ class MuCaroTrainer:
                 current_state=obs,
                 num_simulations=self.num_simulations,
                 is_training=True,
-                valid_mask=env.get_legal_mask() if self.use_valid_mask else None
+                valid_mask=env.get_legal_mask(radius=self.valid_mask_radius) if self.use_valid_mask else None
             )
             if step < self.temp_threshold:
                 action = int(rng.choice(len(pi), p=pi))

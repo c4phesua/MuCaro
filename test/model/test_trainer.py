@@ -24,7 +24,7 @@ class DummyEnv:
     """
     Configurable, deepcopy-safe dummy environment matching the Board contract:
     - Returns torch.Tensor for 'next_state' (compatible with torch.stack in sample_batch).
-    - Tracks legal moves via get_legal_mask() and updates mask state on play().
+    - Tracks legal moves via get_legal_mask(radius=None) and updates mask state on play().
     - Supports decisive wins (winner > 0), ties (winner == -1), invalid moves (ValueError),
       and unexpected runtime errors.
     """
@@ -37,6 +37,7 @@ class DummyEnv:
         outcome_winner=1,
         raise_unexpected_error=False,
         enforce_unique_moves=False,
+        radius_mask_override=None,
     ):
         self.obs_shape = obs_shape
         self.action_space_size = action_space_size
@@ -44,11 +45,13 @@ class DummyEnv:
         self.outcome_winner = outcome_winner
         self.raise_unexpected_error = raise_unexpected_error
         self.enforce_unique_moves = enforce_unique_moves
+        self.radius_mask_override = radius_mask_override
         self.step_count = 0
         self.size = 15  # Required when saving checkpoints
         self.m = 3
         self.legal_mask = [True] * self.action_space_size
         self.get_legal_mask_calls = 0
+        self.get_legal_mask_radii = []
         self.is_restricted = False
 
     def reset(self):
@@ -56,8 +59,11 @@ class DummyEnv:
         self.legal_mask = [True] * self.action_space_size
         return {"next_state": torch.zeros(self.obs_shape, dtype=torch.float32)}
 
-    def get_legal_mask(self):
+    def get_legal_mask(self, radius=None):
         self.get_legal_mask_calls += 1
+        self.get_legal_mask_radii.append(radius)
+        if self.radius_mask_override is not None and radius in self.radius_mask_override:
+            return list(self.radius_mask_override[radius])
         return list(self.legal_mask)
 
     def play(self, action):
@@ -350,6 +356,103 @@ def test_self_play_with_valid_mask_prevents_duplicate_illegal_moves():
     assert len(game_data["actions"]) == 9
     assert len(set(game_data["actions"])) == 9
     assert game_data["rewards"][-1] == 0.0  # Clean tie, no -1.0 invalid-move penalty
+
+def test_trainer_valid_mask_radius_configuration():
+    """Verify valid_mask_radius defaults to None and stores explicit integer values."""
+    env = DummyEnv()
+    network = DummyNetwork()
+    mcts = DummyMCTS(network=network)
+
+    default_trainer = MuCaroTrainer(env=env, mcts=mcts, network=network)
+    assert default_trainer.valid_mask_radius is None
+
+    local_trainer = MuCaroTrainer(env=env, mcts=mcts, network=network, valid_mask_radius=2)
+    assert local_trainer.valid_mask_radius == 2
+
+
+@pytest.mark.parametrize("radius", [None, 1, 2])
+def test_self_play_forwards_valid_mask_radius_to_env(trainer, radius):
+    """
+    Verify self_play_game() forwards valid_mask_radius to env.get_legal_mask(radius=...)
+    at every step and passes the returned radius-specific mask to mcts.simulate().
+    """
+    custom_mask = [i % 2 == 0 for i in range(9)]
+    env = DummyEnv(
+        obs_shape=(2, 9),
+        action_space_size=9,
+        max_steps=5,
+        radius_mask_override={radius: custom_mask} if radius is not None else None,
+    )
+    trainer.use_valid_mask = True
+    trainer.valid_mask_radius = radius
+
+    trainer.self_play_game(env=env, mcts=trainer.mcts)
+
+    assert env.get_legal_mask_calls == 5
+    assert env.get_legal_mask_radii == [radius] * 5
+    if radius is not None:
+        assert all(rec["valid_mask"] == custom_mask for rec in trainer.mcts.call_history)
+
+
+def test_self_play_ignores_valid_mask_radius_when_use_valid_mask_false(trainer):
+    """
+    Verify that when use_valid_mask=False, env.get_legal_mask() is never called
+    and valid_mask=None is passed to mcts.simulate(), even if valid_mask_radius is set.
+    """
+    trainer.use_valid_mask = False
+    trainer.valid_mask_radius = 2
+
+    trainer.self_play_game(env=trainer.env, mcts=trainer.mcts)
+
+    assert trainer.env.get_legal_mask_calls == 0
+    assert trainer.env.get_legal_mask_radii == []
+    assert len(trainer.mcts.call_history) == 5
+    assert all(rec["valid_mask"] is None for rec in trainer.mcts.call_history)
+
+
+@patch("model.trainer.save_checkpoint")
+def test_run_loop_parallel_self_play_forwards_valid_mask_radius(mock_save_checkpoint, mock_evaluator):
+    """
+    Verify parallel self-play workers in run() apply trainer.valid_mask_radius
+    when querying their deep-copied environments for legal masks.
+    """
+    radius_2_mask = [True, False, True, False, True, False, True, False, True]
+    env = DummyEnv(
+        obs_shape=(2, 9),
+        action_space_size=9,
+        max_steps=3,
+        radius_mask_override={2: radius_2_mask},
+    )
+    network = DummyNetwork(action_space_size=9)
+    mcts = DummyMCTS(action_space_size=9, network=network)
+
+    radius_trainer = MuCaroTrainer(
+        env=env,
+        mcts=mcts,
+        network=network,
+        use_valid_mask=True,
+        valid_mask_radius=2,
+        buffer_size=20,
+        batch_size=2,
+        unroll_steps=2,
+        num_simulations=4,
+    )
+
+    radius_trainer.run(
+        evaluator=mock_evaluator,
+        checkpoint_path="./dummy_checkpoints",
+        model_name="radius_model",
+        num_iterations=1,
+        games_per_iter=4,
+        train_steps_per_iter=1,
+        min_buffer_size=100,
+        num_workers=2,
+    )
+
+    assert len(mcts.call_history) == 4 * 3
+    assert all(rec["valid_mask"] == radius_2_mask for rec in mcts.call_history)
+    # Original trainer.env remains untouched due to deepcopy per worker
+    assert radius_trainer.env.get_legal_mask_radii == []
 
 
 # ==============================================================================
