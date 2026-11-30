@@ -222,8 +222,6 @@ class MuCaroTrainer:
     ) -> List[Dict[str, float]]:
         """Main training loop: Self-Play -> Replay Buffer -> Gradient Updates."""
         history = []
-        mean_game_length = 0
-
         for iteration in range(1, num_iterations + 1):
             workers = min(num_workers, games_per_iter)
             self._set_eval_mode()
@@ -242,9 +240,7 @@ class MuCaroTrainer:
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     games = list(executor.map(_play_one, range(games_per_iter)))
             self.replay_buffer.extend(games)
-            for g in games:
-                mean_game_length += len(g["observations"])
-            mean_game_length = mean_game_length / len(games)
+            mean_game_length = sum(len(g["observations"]) for g in games) / len(games)
 
             if len(self.replay_buffer) < min_buffer_size:
                 continue
