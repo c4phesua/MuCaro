@@ -73,7 +73,7 @@ def load_replay_buffer(filepath: str, maxlen: Optional[int] = None) -> deque:
     replay_buffer: deque = deque(maxlen=buffer_size)
 
     for packed in packed_games:
-        obs_tensor = packed["observations"].to(dtype=torch.float32)
+        obs_tensor = packed["observations"].to(device=torch.get_default_device(), dtype=torch.float32)
         pol_np = packed["policies"].numpy()
         replay_buffer.append({
             "observations": [obs_tensor[i] for i in range(obs_tensor.shape[0])],
