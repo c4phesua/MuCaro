@@ -292,6 +292,11 @@ def test_get_legal_moves():
     assert board.get_legal_mask() == [False, True, False, True, True, False, True, True, False]
 
 
+def test_get_legal_moves_radius_empty_board():
+    board = Board(size=3)
+    assert board.get_legal_mask(radius=1) == [True, True, True, True, True, True, True, True, True]
+
+
 # --- Helper to quickly construct board states for check_win tests ---
 def _make_board(
         size: int,
@@ -579,3 +584,79 @@ def test_reset_after_draw_allows_new_game():
     next_res = board.play(4)
     assert next_res['done'] is False
     assert board.state[0][4].item() == 1.0
+
+
+# ==================== 5. LOCAL ACTION MASK (radius) ====================
+
+def test_get_legal_mask_radius_1_center_5x5():
+    """A single stone at the center of a 5x5 board with radius=1 enables only its 8 adjacent squares."""
+    board = Board(size=5)
+    board.play(12)  # Center (row=2, col=2)
+
+    expected_indices = {6, 7, 8, 11, 13, 16, 17, 18}
+    expected_mask = [i in expected_indices for i in range(25)]
+    assert board.get_legal_mask(radius=1) == expected_mask
+
+
+@pytest.mark.parametrize(
+    "corner_move, expected_indices",
+    [
+        (0, {1, 5, 6}),  # Top-left corner
+        (24, {18, 19, 23}),  # Bottom-right corner
+    ],
+)
+def test_get_legal_mask_radius_1_corners_no_wrap(corner_move, expected_indices):
+    """Corner stones with radius=1 must respect board edges and not wrap around."""
+    board = Board(size=5)
+    board.play(corner_move)
+
+    expected_mask = [i in expected_indices for i in range(25)]
+    assert board.get_legal_mask(radius=1) == expected_mask
+
+
+def test_get_legal_mask_radius_2_center_7x7():
+    """A center stone on a 7x7 board with radius=2 enables the 5x5 window excluding the center."""
+    board = Board(size=7)
+    board.play(24)  # Center (row=3, col=3)
+
+    expected_indices = {
+        r * 7 + c
+        for r in range(1, 6)
+        for c in range(1, 6)
+        if not (r == 3 and c == 3)
+    }
+    expected_mask = [i in expected_indices for i in range(49)]
+    assert board.get_legal_mask(radius=2) == expected_mask
+    assert sum(board.get_legal_mask(radius=2)) == 24
+
+
+def test_get_legal_mask_radius_1_both_players_and_overlap():
+    """Radius mask must expand around stones of both players, merge overlaps, and exclude occupied cells."""
+    board = Board(size=5)
+    board.play(0)  # Player 0 at (0, 0) -> neighbors {1, 5, 6}
+    board.play(2)  # Player 1 at (0, 2) -> neighbors {1, 3, 6, 7, 8}
+
+    expected_after_two = {1, 3, 5, 6, 7, 8}
+    assert board.get_legal_mask(radius=1) == [i in expected_after_two for i in range(25)]
+
+    board.play(1)  # Player 0 fills overlapping neighbor (0, 1)
+    expected_after_three = {3, 5, 6, 7, 8}
+    assert board.get_legal_mask(radius=1) == [i in expected_after_three for i in range(25)]
+
+
+def test_get_legal_mask_large_radius_matches_unrestricted():
+    """A radius at least as large as the board size must produce the same mask as radius=None."""
+    board = Board(size=5)
+    board.play(0)
+    board.play(12)
+
+    assert board.get_legal_mask(radius=5) == board.get_legal_mask(radius=None)
+
+
+def test_get_legal_mask_radius_full_board():
+    """A completely filled board must return all False even when radius is set."""
+    board = Board(size=3)
+    for move in (0, 1, 2, 5, 3, 6, 4, 8, 7):
+        board.play(move)
+
+    assert board.get_legal_mask(radius=1) == [False] * 9

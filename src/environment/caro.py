@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 from torch import zeros
 
@@ -102,5 +104,11 @@ class Board:
             return -1
         return 0
 
-    def get_legal_mask(self):
-        return ((self.state[0] + self.state[1]) == 0).tolist()
+    def get_legal_mask(self, radius: Optional[int] = None):
+        occupied = self.state[0] + self.state[1]
+        if radius is None or not occupied.any().item():
+            return (occupied == 0).tolist()
+        board_view = occupied.view(1, self.size, self.size)
+        kernel = 2 * radius + 1
+        expanded = torch.nn.functional.max_pool2d(board_view, kernel_size=kernel, stride=1, padding=radius).view(-1)
+        return ((expanded == 1) & (occupied == 0)).tolist()
