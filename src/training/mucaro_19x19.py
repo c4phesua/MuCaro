@@ -37,5 +37,4 @@ if __name__ == '__main__':
                 min_buffer_size=50, model_name=f'{MODEL_NAME}-v1', checkpoint_path=CHECK_POINT_DIR,
                 num_workers=10)
     buffer_path = os.path.join(CHECK_POINT_DIR, "buffers", f"{MODEL_NAME}-buffer.pt")
-    save_replay_buffer(filepath=buffer_path,
-                       replay_buffer=trainer.replay_buffer)
+    save_replay_buffer(filepath=buffer_path, replay_buffer=trainer.replay_buffer)
