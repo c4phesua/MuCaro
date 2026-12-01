@@ -12,6 +12,7 @@ os.environ['KERAS_BACKEND'] = 'torch'
 
 from model.utils import load_checkpoint
 from training.network3x3 import get_mucaro_3x3_network
+from training.network19x19 import get_mucaro_19x19_network
 from environment.caro import Board
 import torch
 
@@ -61,16 +62,21 @@ def get_human_move_2d(env: Board) -> int:
 def main():
     parser = argparse.ArgumentParser(description="Load MuCaro checkpoint.")
     parser.add_argument("--checkpoint", type=str, required=True, help="Checkpoint path")
+    parser.add_argument("--size", type=int, required=True, help="Board size")
     parser.add_argument("--simulation", type=int, default=40, help="Number of simulations for MCTS")
     args = parser.parse_args()
 
-    network = get_mucaro_3x3_network()
+    if args.size == 19:
+        network = get_mucaro_19x19_network()
+    else:
+        network = get_mucaro_3x3_network()
     mcts, _, model_infos = load_checkpoint(args.checkpoint, network)
     mcts.network.h_network.eval()
     mcts.network.f_network.eval()
     mcts.network.g_network.eval()
 
-    env = Board(size=model_infos["board_size"], win_length=model_infos["win_length"])
+    env = Board(size=model_infos["board_size"], win_length=model_infos["win_length"],
+                is_restricted=model_infos["is_restricted"])
     print(model_infos)
 
     answer = input("Do you want to go first? (Y/N): ").lower().strip()
@@ -95,9 +101,10 @@ def main():
                     is_training=False,
                     valid_mask=valid_mask
                 )
+                _, _, v = mcts.network.initial_inference(state.unsqueeze(0), training=False)
                 action = int(np.argmax(policy))
                 ai_r, ai_c = divmod(action, env.size)
-                print(f"AI plays: ({ai_r}, {ai_c})")
+                print(f"AI plays: ({ai_r}, {ai_c}) | eval {v.item():.4f}")
 
             board_info = env.play(action)
             state = board_info["next_state"]
