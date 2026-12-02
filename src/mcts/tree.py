@@ -94,8 +94,9 @@ class MCTS:
             valid_actions = [a for a, mask in enumerate(root.valid_mask) if mask]
         else:
             valid_actions = list(range(self.action_space_size))
+        alpha = (self.root_dirichlet_alpha * self.action_space_size) / float(len(valid_actions))
         rng = np.random.default_rng()
-        noise = rng.dirichlet([self.root_dirichlet_alpha] * len(valid_actions))
+        noise = rng.dirichlet([alpha] * len(valid_actions))
         frac = self.root_exploration_fraction
 
         for action, n in zip(valid_actions, noise):
