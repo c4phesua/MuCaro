@@ -60,11 +60,11 @@ def get_mucaro_19x19_network():
     h_x = Reshape(target_shape=(2, 19, 19))(h_input)
     h_x = residual_block(h_x, 32, strides=1)
     h_x = residual_block(h_x, 32, strides=2)
-    h_x = residual_block(h_x, 64, strides=2)
+    h_x = residual_block(h_x, 64, strides=1)
     h_x = residual_block(h_x, 128, strides=2)
-    h_x = Reshape(target_shape=(128, 9))(h_x)
+    h_x = Reshape(target_shape=(128, 25))(h_x)
     h_x = Permute((2, 1))(h_x)
-    h_x = AddPositionalEmbedding(seq_length=9, embed_dim=128)(h_x)
+    h_x = AddPositionalEmbedding(seq_length=25, embed_dim=128)(h_x)
     attn_output = MultiHeadAttention(num_heads=4, key_dim=32)(
         query=h_x,
         value=h_x,
@@ -72,6 +72,7 @@ def get_mucaro_19x19_network():
     )
     h_layers = Add()([h_x, attn_output])
     h_layers = LayerNormalization()(h_layers)
+    h_layers = Dense(48, activation='silu')(h_layers)
     h_layers = Flatten()(h_layers)
     h_layers = Dense(512, activation='linear')(h_layers)
     h_layers = LayerNormalization()(h_layers)
