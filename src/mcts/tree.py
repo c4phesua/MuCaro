@@ -5,8 +5,8 @@ import numpy as np
 import torch
 
 from model.network import MuCaroNetwork
-from src.mcts.minmax import MinMaxStats
-from src.mcts.node import Node
+from mcts.minmax import MinMaxStats
+from mcts.node import Node
 
 
 class MCTS:
