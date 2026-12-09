@@ -194,7 +194,7 @@ def test_ucb_scores_math_and_masking(mcts_env):
     c = math.log((root.visit_count + mcts.pb_c_base + 1) / mcts.pb_c_base) + mcts.pb_c_init
 
     expected_visited = minmax_norm.normalize(0.5) + c * 0.3 * (sqrt_n / (1 + 4))
-    expected_unvisited = minmax_norm.normalize(0.0) + c * 0.5 * sqrt_n
+    expected_unvisited = 0.0 + c * 0.5 * sqrt_n
 
     assert math.isclose(float(scores[2]), expected_visited, rel_tol=1e-5)
     assert math.isclose(float(scores[4]), expected_unvisited, rel_tol=1e-5)

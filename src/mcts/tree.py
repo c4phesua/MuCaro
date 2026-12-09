@@ -76,7 +76,7 @@ class MCTS:
     def ucb_scores(self, parent: Node, min_max_stats: MinMaxStats) -> np.ndarray:
         parent_sqrt_visit = math.sqrt(parent.visit_count)
         c = math.log((parent.visit_count + self.pb_c_base + 1) / self.pb_c_base) + self.pb_c_init
-        q_values = np.full(self.action_space_size, min_max_stats.normalize(0.0), dtype=np.float32)
+        q_values = np.zeros(self.action_space_size, dtype=np.float32)
         p_values = np.full(self.action_space_size, parent_sqrt_visit, dtype=np.float32)
         for child in parent.children.values():
             q_value = child.reward + self.gamma * -child.value()
