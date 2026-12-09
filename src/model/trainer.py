@@ -146,7 +146,7 @@ class MuCaroTrainer:
                 else:
                     # Absorbing state padding after terminal step
                     obs_seq.append(torch.zeros_like(game["observations"][0]))
-                    act_seq.append(0)
+                    act_seq.append(random.randint(0, action_space_size - 1))
                     pol_seq.append(np.zeros(action_space_size, dtype=np.float32))
                     val_seq.append(0.0)
                     rew_seq.append(0.0)
